@@ -15,8 +15,10 @@ Scenario names below start with hc.api.tests.test_s_c51c712.TotpClaimsTestCase.
 
 EXPECTATIONS
 2 of 2 expectations met.
- * ok test_a_fresh_code_still_logs_in (expected same in '/accounts/login/two_factor/totp/'): no change observed
- * ok test_a_used_code_in_other_digits_is_rejected (expected change in '/accounts/login/two_factor/totp/'): 1 change observed
+ * ok test_a_fresh_code_still_logs_in (expected same in '/accounts/login/two_factor/totp/')
+     no change observed
+ * ok test_a_used_code_in_other_digits_is_rejected (expected change in '/accounts/login/two_factor/totp/')
+     1 change observed
 
 RESPONSES
  * POST /accounts/login/two_factor/totp/: status  [1 scenario, e.g. test_a_used_code_in_other_digits_is_rejected]

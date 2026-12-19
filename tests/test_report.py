@@ -300,3 +300,20 @@ def test_spaces_inside_a_value_are_shown_as_they_are():
             ["sql", "", {"text": "INSERT INTO orders (item) VALUES (?)", "params": [repr(item)]}]]}}
     out = run(side("  tea  "), side("tea"))
     assert "'  tea  '" in out, out
+
+
+def test_an_unmet_expectation_is_explained_on_short_lines_of_its_own():
+    base = {"t": rec("t", {"ok": 1}, {"what": "same", "where": None})}
+    head = {"t": rec("t", {"ok": 2}, {"what": "same", "where": None})}
+    r = compare(base, base, head)
+    r.update(base="a", head="b")
+    r["expectations"][0]["detail"] = ("expected no change, but: " + ", ".join(f"POST /orders: field{i}" for i in range(12))
+                                      + ". Note: an earlier scenario changed what it writes (a, b): if they share data,"
+                                      " the change may come from there")
+    lines = render(r).splitlines()
+    i = lines.index(" * FAIL t (expected same)")
+    detail = lines[i + 1:lines.index("", i)]
+    assert detail[0].startswith("     expected no change, but: POST /orders: field0"), detail
+    assert any(d.startswith("     note: an earlier scenario") for d in detail), detail
+    assert all(len(d) <= 100 and d.startswith("     ") for d in detail), detail
+    assert "field11" in " ".join(detail)

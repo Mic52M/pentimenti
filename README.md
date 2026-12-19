@@ -4,6 +4,8 @@
 
 It runs the old and the new version of your code on the same scenarios, records what each one does to the outside world, and prints the difference: API responses, database writes, emails, outgoing calls, files.
 
+![An agent's commit claims three things; pentimenti runs both versions and finds that two are false](https://raw.githubusercontent.com/Mic52M/pentimenti/main/docs/demo.gif)
+
 ```console
 $ pentimenti main my-branch -s tests/scenario_delete_user.py
 
@@ -60,9 +62,16 @@ Scenario names below start with test_claims.py::
 
 EXPECTATIONS
 2 of 3 expectations not met.
- * FAIL test_bulk_order_with_token_is_unchanged (expected same): expected no change, but: POST /orders: id, POST /orders: total, INSERT orders: total has a new value. Note: an earlier scenario changed what it writes (test_order_without_token_is_refused, test_live_feed_without_token_is_refused): if they share data, as with fixtures kept across tests, the change may come from there
- * FAIL test_live_feed_without_token_is_refused (expected change in 'WS /live: status'): expected a change matching 'WS /live: status', none observed (other changes: WS /live: orders)
- * ok test_order_without_token_is_refused (expected change in 'POST /orders: status'): 1 change observed
+ * FAIL test_bulk_order_with_token_is_unchanged (expected same)
+     expected no change, but: POST /orders: id, POST /orders: total, INSERT orders: total has a new
+     value
+     note: an earlier scenario changed what it writes (test_order_without_token_is_refused,
+     test_live_feed_without_token_is_refused): if they share data, as with fixtures kept across
+     tests, the change may come from there
+ * FAIL test_live_feed_without_token_is_refused (expected change in 'WS /live: status')
+     expected a change matching 'WS /live: status', none observed (other changes: WS /live: orders)
+ * ok test_order_without_token_is_refused (expected change in 'POST /orders: status')
+     1 change observed
 ```
 
 The WebSocket is not protected (the token check is a middleware that never sees WebSockets), and a bulk discount disappeared. The full example is in [`examples/agent-claims`](https://github.com/Mic52M/pentimenti/tree/main/examples/agent-claims).

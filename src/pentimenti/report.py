@@ -1,5 +1,6 @@
 """Text and Markdown output."""
 import re
+import textwrap
 
 NAMES = dict(response="Responses", write="Database writes", email="Email", http="Outgoing HTTP", mock="Mocked calls",
              file="Files", process="Processes")
@@ -256,7 +257,15 @@ def render(r, markdown=False, limit=12):
         for x in bad + [x for x in ex if x["ok"]]:
             mark = ("FAIL" if not x["ok"] else "ok") if not markdown else ("❌" if not x["ok"] else "✅")
             want = x["what"] + (f" in {x['where']!r}" if x.get("where") else "")
-            out.append(f"{bullet} {mark} {_short(nm(x['scenario']), 110)} (expected {want}): {_short(x['detail'].replace(pre, '') if pre else x['detail'], 420)}")
+            detail = _short(x['detail'].replace(pre, '') if pre else x['detail'], 420)
+            if markdown:
+                out.append(f"{bullet} {mark} {_short(nm(x['scenario']), 110)} (expected {want}): {detail}")
+                continue
+            # In a terminal the reason goes below the name, wrapped, with the note on a line of its own
+            out.append(f"{bullet} {mark} {_short(nm(x['scenario']), 110)} (expected {want})")
+            for i, part in enumerate(detail.split(". Note: ")):
+                out.extend(textwrap.wrap(("note: " if i else "") + part, 100, initial_indent="     ", subsequent_indent="     ",
+                                         break_long_words=False, break_on_hyphens=False))
         out.append("")
     risks = r.get("risks") or []
     if risks:
