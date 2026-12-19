@@ -5,29 +5,29 @@ branding:
   color: purple
 inputs:
   base:
-    description: Version to compare against. Default, the pull request's base commit.
+    description: "Version to compare against. Default, the pull request's base commit."
     default: ""
   head:
-    description: Version to check. Default, the pull request's head commit, or HEAD.
+    description: "Version to check. Default, the pull request's head commit, or HEAD."
     default: ""
   scenarios:
-    description: Test files to run on both versions, separated by spaces. Default, the project's tests.
+    description: "Test files to run on both versions, separated by spaces. Default, the project's tests."
     default: ""
   command:
-    description: Test command, as after `--` on the command line. Default, `python -m pytest -q`.
+    description: "Test command, as after `--` on the command line. Default, `python -m pytest -q`."
     default: ""
   args:
-    description: Other pentimenti options, such as `--cwd backend --copy .env`.
+    description: "Other pentimenti options, such as `--cwd backend --copy .env`."
     default: ""
   fail-on:
-    description: Also fail the job when the report lists a risk (`risk`) or any change in behaviour (`change`). Default, only an unmet expectation fails it.
+    description: "Also fail the job when the report lists a risk (`risk`) or any change in behaviour (`change`). Default, only an unmet expectation fails it."
     default: ""
   comment:
-    description: Post the report as a pull request comment, and update it on each push. Needs `pull-requests: write`.
+    description: "Post the report as a pull request comment, and update it on each push. Needs `pull-requests: write`."
     default: "true"
 outputs:
   exit-code:
-    description: 0 nothing to fail on, 1 an unmet expectation (or a risk or a change, with fail-on), 2 pentimenti could not run.
+    description: "0 nothing to fail on, 1 an unmet expectation (or a risk or a change, with fail-on), 2 pentimenti could not run."
     value: ${{ steps.run.outputs.exit-code }}
 runs:
   using: composite

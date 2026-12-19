@@ -38,7 +38,7 @@ Issues = "https://github.com/Mic52M/pentimenti/issues"
 Changelog = "https://github.com/Mic52M/pentimenti/releases"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "httpx", "sqlalchemy>=2", "requests", "flask", "fastapi", "django", "psycopg[binary]", "psycopg2-binary", "asyncpg", "pytest-xdist"]
+dev = ["pytest>=8", "httpx", "sqlalchemy>=2", "requests", "flask", "fastapi", "django", "psycopg[binary]", "psycopg2-binary", "asyncpg", "pytest-xdist", "pyyaml"]
 
 [project.scripts]
 pentimenti = "pentimenti.cli:main"

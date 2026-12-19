@@ -157,7 +157,7 @@ jobs:
           fail-on: risk                     # optional: also fail on a risk (or: change)
 ```
 
-The report goes in a comment on the pull request, updated on every push, and in the job summary. The job fails when an expectation is not met, and with `fail-on` also on a risk or a change. Inputs: `base`, `head`, `scenarios`, `command`, `fail-on`, `args` (other options, such as `--cwd backend`), `comment`.
+The report goes in a comment on the pull request, updated on every push, and in the job summary. On pull requests from forks GitHub gives a read-only token, so the comment is skipped with a warning and the report stays in the job summary. The job fails when an expectation is not met, and with `fail-on` also on a risk or a change. Inputs: `base`, `head`, `scenarios`, `command`, `fail-on`, `args` (other options, such as `--cwd backend`), `comment`.
 
 ### With a coding agent
 
