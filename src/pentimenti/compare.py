@@ -272,7 +272,11 @@ class Scenario:
     def __init__(self, raw):
         self.ok, self.error = raw["ok"], raw.get("error", "")
         self.sql = [q for k, _, f in raw["effects"] if k == "sql" for q in _each_row(Sql(f))]
-        self.other = [Other(k, i, f) for k, i, f in raw["effects"] if k != "sql"]
+        # A file event says only that a file was written or removed: how many times is not behaviour
+        # (a log opened to create it, then by its handler, depends on which parallel worker came first).
+        files = set()
+        self.other = [Other(k, i, f) for k, i, f in raw["effects"] if k != "sql"
+                      and not (k == "file" and (i in files or files.add(i)))]
         self.size = len(raw["effects"])
         self.expect = raw.get("expect")
 

@@ -22,7 +22,16 @@ _RULES = [(re.compile(p), s) for p, s in [
 ]]
 _SIGNED = re.compile(r"\.?(?:<token>|e30|[\w-]+):<time>(?=:<token>)")
 _WORD = re.compile(r"[\w-]{16,}")
+# Base64 of random bytes, such as a secret sealed with libsodium, whose randomness the recorder cannot pin.
+# Masked whole: its + and / fall at random, so the word rule below would cut it into a random number of parts.
+_B64 = re.compile(r"(?<![\w+/=])[A-Za-z0-9+/]{32,}={0,2}(?![\w+/=])")
 _HEX = re.compile(r"[0-9a-f]{16,}$")
+
+
+def _b64(m):
+    b = m[0]
+    random = ("+" in b or b.endswith("=")) and re.search("[a-z]", b) and re.search("[A-Z]", b) and re.search("[0-9]", b)
+    return "<token>" if random else b
 
 
 def _word(m):
@@ -43,4 +52,4 @@ def norm(text):
         return text
     for rx, sub in _RULES:
         text = rx.sub(sub, text)
-    return _SIGNED.sub("<token>:<time>", _WORD.sub(_word, text))
+    return _SIGNED.sub("<token>:<time>", _WORD.sub(_word, _B64.sub(_b64, text)))

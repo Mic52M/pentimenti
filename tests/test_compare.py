@@ -643,3 +643,24 @@ def test_a_statement_that_now_runs_after_a_scenario_that_now_passes_is_not_blame
     a = {"a::fixed": rec(ok=False)["t"], "b::later": rec()["t"]}
     n = {"a::fixed": rec(up)["t"], "b::later": rec(up)["t"]}
     assert compare(a, a, n)["after_further"] == []
+
+
+def test_random_base64_with_a_random_count_of_slashes_and_pluses_is_ignored():
+    # A sealed secret, as libsodium encrypts it: fresh randomness each run, which the recorder cannot pin.
+    # Its + and / fall at random, so the pieces of the text differ in number from run to run.
+    blobs = ("O1LHGZoqzpQ+QOUbrwLvUVEMY9EfJvMGEzwGT0EIfhsi7gwNcbkyQu7Q9hkPA85Z091TUe+jVpGOgVOMZBpOuQ==",
+             "EA8RBIKjMCh31fEEJ5j7cSeSPrm5umx56mde4hE/GADnNlxVs8Fxqii1Pj4yD+6z1+phcm5hqpWZBAc78Mtp/Q==",
+             "KjtGWMpRN8BrCoyLP6NEuWDddQB4x4R9ZtEW6lBwJXUlcEAkn0XzTpZiXAdS8y5k6YCOQERAN5CbDa0+wDiO6Q==")
+    one, two, three = (rec(resp("/x", {"sent": f"{{'encrypted_value': '{b}', 'key_id': '1234'}}"})) for b in blobs)
+    assert titles(one, two, three) == []
+    four = rec(resp("/x", {"sent": f"{{'encrypted_value': '{blobs[2]}', 'key_id': '9999'}}"}))
+    assert titles(one, two, four) == ["GET /x: sent"]
+
+
+def test_a_file_written_twice_is_the_same_as_once():
+    # A log opened once to create it and once by its handler: which test creates it depends on which
+    # parallel worker gets there first, so how often a file is opened is not behaviour.
+    once = rec(("file", "write ./logs/app.log", {}))
+    twice = rec(("file", "write ./logs/app.log", {}), ("file", "write ./logs/app.log", {}))
+    assert titles(once, once, twice) == [] and titles(twice, twice, once) == []
+    assert titles(once, once, rec()) == ["write ./logs/app.log no longer happens"]
