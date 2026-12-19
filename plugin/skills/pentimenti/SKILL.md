@@ -10,7 +10,7 @@ argument-hint: "[base revision] [claims to check]"
 
 ## Steps
 
-0. **Check that it is installed**, in the project's environment: `pentimenti --version`, or the same command from the project's virtualenv (`.venv/bin/pentimenti`). If it is missing, tell the person how to install it (`pip install git+https://github.com/Mic52M/pentimenti`, in the environment the tests run in) and stop there: do not install packages without their go-ahead.
+0. **Check that it is installed**, in the project's environment: `pentimenti --version`, or the same command from the project's virtualenv (`.venv/bin/pentimenti`). If it is missing, tell the person how to install it (`pip install pentimenti`, in the environment the tests run in) and stop there: do not install packages without their go-ahead.
 1. **Read the change and its claims.** `git diff` for uncommitted work, `git diff BASE HEAD` for a pull request. List the paths a user can take through the changed lines, including the refusals (wrong user, missing field, empty list). Then list every claim made about the change: in the commit message, the pull request description, or your own summary ("unauthenticated requests are refused", "the total now includes tax", "nothing else changes").
 2. **Write one scenario file** in the project's tests folder, for example `tests/scenario_tmp_orders.py`, with one test function per path:
    - Reuse the project's fixtures (`client`, logged-in user, factories). Look at a nearby test first.

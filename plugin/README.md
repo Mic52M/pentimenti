@@ -7,7 +7,7 @@ A coding agent says what its change does. This plugin lets the agent check it: [
 The plugin needs the `pentimenti` command in the project's Python environment:
 
 ```bash
-pip install git+https://github.com/Mic52M/pentimenti
+pip install pentimenti
 ```
 
 Then, in Claude Code:

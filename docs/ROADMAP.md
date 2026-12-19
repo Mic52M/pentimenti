@@ -14,5 +14,5 @@ A **use** is one change examined: a commit, or uncommitted work, whatever the nu
    *Done when* Mealie commit 73de46a goes from 128 entries to fewer than 20 without losing important information.
 4. **Speed.** *Done on December 18, 2026 (cache, test selection, xdist).* With `pytest-xdist`, and by reusing the two base runs when the commit does not change.
 5. **Claude Code plugin.** A plugin, installable from a marketplace in this repository, that lets an agent check its own change before saying it is done.
-6. **Release.** Replace `YOUR-NAME` in the README, put a real example from step 1 at the top, add automatic checks on GitHub, then PyPI (on December 19, 2026 the name `pentimenti` was free).
+6. **Release.** Done on December 19, 2026: a real example at the top of the README, automatic checks on GitHub, version 0.1.0 on PyPI, published from GitHub releases with trusted publishing.
 7. **Automatic comment on pull requests**, with the `--markdown` output.

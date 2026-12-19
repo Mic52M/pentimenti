@@ -81,7 +81,7 @@ An unmet expectation makes pentimenti exit with 1. No model judges anything: a d
 Python 3.10 or newer, on macOS or Linux (Windows is not tested), in the same environment as your project:
 
 ```bash
-pip install git+https://github.com/Mic52M/pentimenti
+pip install pentimenti
 ```
 
 ## Use
