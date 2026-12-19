@@ -177,6 +177,8 @@ The repository holds a Claude Code plugin, in [`plugin/`](https://github.com/Mic
 /plugin install pentimenti@pentimenti-tools
 ```
 
+For the Claude directory the repository holds [`plugin-skill/`](https://github.com/Mic52M/pentimenti/blob/main/plugin-skill/README.md): the same skill without the check before stopping, since the directory takes hooks only from verified organizations.
+
 Other agents can follow the same steps: they are plain text in [`plugin/skills/pentimenti/SKILL.md`](https://github.com/Mic52M/pentimenti/blob/main/plugin/skills/pentimenti/SKILL.md). For Claude Code without the plugin, copy that folder to `.claude/skills/` in your project.
 
 The same method, tried on five commits of a real project, is in [`examples/mealie`](https://github.com/Mic52M/pentimenti/blob/main/examples/mealie/README.md); [`examples/healthchecks`](https://github.com/Mic52M/pentimenti/blob/main/examples/healthchecks/README.md) checks a security fix whose own tests mock the part that changed.

@@ -1,0 +1,21 @@
+{
+  "name": "pentimenti",
+  "displayName": "pentimenti",
+  "version": "0.1.0",
+  "description": "Check what a Python code change really does: run the old and the new version on the same scenarios, compare responses, database writes, emails, outgoing HTTP and files, and test each claim made about the change.",
+  "author": {
+    "name": "pentimenti contributors"
+  },
+  "homepage": "https://github.com/Mic52M/pentimenti",
+  "repository": "https://github.com/Mic52M/pentimenti",
+  "license": "Apache-2.0",
+  "keywords": [
+    "code-review",
+    "testing",
+    "python",
+    "django",
+    "fastapi",
+    "flask",
+    "verification"
+  ]
+}

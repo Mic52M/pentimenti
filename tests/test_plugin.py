@@ -136,3 +136,17 @@ def test_notes_stay_private_and_never_go_through_a_link(tmp_path):
     s.send("UserPromptSubmit", prompt="x")
     s.edit("app/views.py")
     assert s.stop() is None and not any(target.rglob("*.json"))
+
+
+def test_the_directory_plugin_is_the_main_plugin_without_hooks():
+    # The Claude directory takes command hooks and scripts only from verified organizations,
+    # so plugin-skill/ ships the same skill and nothing that runs by itself.
+    lite = ROOT / "plugin-skill"
+    main = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text())
+    main.pop("userConfig")
+    assert json.loads((lite / ".claude-plugin" / "plugin.json").read_text()) == main
+    assert (lite / "skills/pentimenti/SKILL.md").read_text() == (PLUGIN / "skills/pentimenti/SKILL.md").read_text()
+    assert (lite / "LICENSE").read_text() == (ROOT / "LICENSE").read_text()
+    files = {p.relative_to(lite).as_posix() for p in lite.rglob("*") if p.is_file()}
+    assert files == {".claude-plugin/plugin.json", ".claude-plugin/icon.png", "LICENSE", "README.md",
+                     "skills/pentimenti/SKILL.md"}
