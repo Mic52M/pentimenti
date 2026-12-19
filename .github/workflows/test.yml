@@ -1,0 +1,36 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        # No macOS: hosted macOS runners were not acquired, three runs in a row.
+        # macOS is checked locally, as docs/ITERATIONS.md records.
+    services:
+      postgres:
+        image: postgres:17
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 20
+        env:
+          POSTGRES_USER: pentimenti
+          POSTGRES_PASSWORD: pentimenti
+        ports: ["5432:5432"]
+    env:
+      PENTIMENTI_TEST_PG: postgresql://pentimenti:pentimenti@localhost:5432
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e '.[dev]'
+      - run: git config --global user.email ci@example.com && git config --global user.name ci
+      - run: python -m pytest -q

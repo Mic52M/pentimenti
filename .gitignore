@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+research_notes/
+reports/
+# iCloud conflict copies (the project lives in a synced folder)
+* [0-9].*

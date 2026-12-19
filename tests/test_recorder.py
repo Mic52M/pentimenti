@@ -1,0 +1,128 @@
+import io
+import os
+import sys
+import zipfile
+
+os.environ.setdefault("PENTIMENTI_OUT", os.path.join(os.path.dirname(__file__), "_unused"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "pentimenti", "_inject"))
+import pentimenti_recorder as rec  # noqa: E402
+
+if os.environ.get("PENTIMENTI_OUT", "").endswith("_unused"):
+    del os.environ["PENTIMENTI_OUT"]
+
+
+def zipped(text, when):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(zipfile.ZipInfo("recipe.json", date_time=when), text)
+    return buf.getvalue()
+
+
+def test_a_zip_is_recorded_by_its_content_not_its_bytes():
+    a = rec._plain(zipped('{"name": "pie"}', (2026, 1, 1, 10, 0, 0)))
+    b = rec._plain(zipped('{"name": "pie"}', (2026, 1, 1, 10, 0, 6)))
+    assert a == b and "recipe.json" in a and '"pie"' in a, (a, b)
+    assert rec._plain(zipped('{"name": "cake"}', (2026, 1, 1, 10, 0, 0))) != a
+
+
+def test_other_binary_data_is_recorded_by_size():
+    assert rec._plain(bytes([0xFF, 0xD8, 0xFF, 0x00]) * 10) == "<40 bytes of binary data>"
+
+
+def test_text_bytes_are_still_text():
+    assert rec._plain("héllo".encode()) == "héllo"
+
+
+def test_a_zip_of_mostly_text_is_still_read_as_a_zip():
+    text = '{"name": "pie", "notes": "' + "x" * 5000 + '"}'
+    a = rec._plain(zipped(text, (2026, 1, 1, 10, 0, 0)))
+    assert a == rec._plain(zipped(text, (2026, 1, 1, 10, 0, 6))) and a.startswith("zip ")
+
+
+def test_vary_is_not_recorded(monkeypatch):
+    """Compression middleware adds Vary once a body grows past a size: it says nothing about behaviour."""
+    got = []
+    monkeypatch.setattr(rec, "emit", lambda kind, ident, **f: got.append(f))
+    rec._response("GET", "/x", 200, {"vary": "Accept-Encoding", "cache-control": "no-store"}, b"{}")
+    assert got[0]["headers"] == {"cache-control": "no-store"}
+
+
+def test_the_machine_name_is_not_recorded():
+    import socket
+    host = socket.gethostname()
+    assert host not in rec._plain(f"host='{host}' level=40") or len(host) < 4
+
+
+def test_a_long_failure_keeps_the_line_that_names_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(rec, "OUT", str(tmp_path))
+    rec.begin("t")
+    cur = rec._current
+    page = "b'" + "<div>x</div>\\n" * 400 + "'"
+    rec.end(False, "Traceback\n  File x\nAssertionError: Couldn't find '/fail' in the following response\n" + page)
+    assert "AssertionError: Couldn't find '/fail'" in cur["error"]
+
+
+def test_email_attachments_are_recorded_by_name_type_and_size(monkeypatch):
+    from email.mime.text import MIMEText
+    got = []
+    monkeypatch.setattr(rec, "emit", lambda kind, ident, **f: got.append(f))
+    m = MIMEText("hello")
+    m.add_header("Content-Disposition", "attachment", filename="ping.eml")
+    assert rec._attachments([("report.csv", "a,b\n1,2\n", "text/csv"), m]) == [
+        "report.csv (text/csv, 8 bytes)", "ping.eml (text/plain)"]
+
+
+def test_request_headers_are_recorded_by_fingerprint_not_value():
+    h = rec._sent({"Authorization": "Bearer s3cret", "Accept": "application/json"})
+    assert set(h) == {"authorization", "accept"} and "s3cret" not in str(h)
+    assert h != rec._sent({"Authorization": "Bearer other", "Accept": "application/json"})
+
+
+def test_request_headers_as_pairs_are_read_too():
+    assert set(rec._sent([(b"Authorization", b"Bearer x")])) == {"authorization"}
+
+
+def test_credentials_are_sent_with_an_authorization_header_or_a_cookie():
+    assert rec._creds({"Authorization": "Bearer x"}) == "sent"
+    assert rec._creds([(b"cookie", b"session=1")]) == "sent"
+    assert rec._creds({"accept": "*/*"}) == "none"
+    assert rec._creds({}, cookies={"sessionid": "1"}) == "sent"
+
+
+def test_the_html_part_of_an_email_is_recorded(monkeypatch):
+    from django.conf import settings
+    if not settings.configured:
+        settings.configure()
+    from django.core import mail
+    got = []
+    monkeypatch.setattr(rec, "emit", lambda kind, ident, **f: got.append(f))
+    monkeypatch.setattr(mail.EmailMessage, "send", lambda self, *a, **k: 1)      # no real mailer
+    rec.p_django_mail(mail)
+    m = mail.EmailMultiAlternatives("Invite", "plain", "a@x.io", ["b@x.io"])
+    m.attach_alternative("<p>Join <span>x</span></p>", "text/html")
+    m.send()
+    assert got[0]["html"] == "<p>Join <span>x</span></p>", got
+
+
+def test_the_steps_inside_rmtree_are_not_recorded_one_by_one(monkeypatch, tmp_path):
+    got = []
+    monkeypatch.setattr(rec, "emit", lambda kind, ident, **f: got.append(ident))
+    monkeypatch.setattr(rec, "_current", {"effects": []})
+    rec._audit("shutil.rmtree", (str(tmp_path / "d"), None))
+    rec._audit("os.rmdir", ("images", 7))
+    rec._audit("os.remove", ("a.png", 7))
+    rec._audit("os.remove", (str(tmp_path / "x.txt"), None))
+    assert got == [f"rmtree {tmp_path}/d", f"remove {tmp_path}/x.txt"], got
+
+
+def test_os_system_and_the_environment_given_to_a_process_are_recorded(monkeypatch):
+    got = []
+    monkeypatch.setattr(rec, "emit", lambda kind, ident, **f: got.append((kind, ident, f)))
+    monkeypatch.setattr(rec, "_current", {"effects": []})
+    rec._audit("os.system", (b'logger "x"; touch pwn',))
+    env = dict(os.environ, NAME="db backup", API_TOKEN="s3cret")
+    rec._audit("subprocess.Popen", ("/bin/sh", ["/bin/sh", "-c", 'logger "$NAME"'], None, env))
+    assert got[0] == ("process", "sh", {"argv": ["/bin/sh", "-c", 'logger "x"; touch pwn']}), got
+    kind, ident, f = got[1]
+    assert f["env"]["NAME"] == "db backup" and "s3cret" not in str(f) and "API_TOKEN" in f["env"], f
+    assert "PATH" not in f["env"], f            # inherited unchanged: not the code's doing

@@ -1,0 +1,134 @@
+"""Database drivers used without an ORM, and PostgreSQL. The PostgreSQL tests need a server: set
+PENTIMENTI_TEST_PG to a URL of a user that may create databases, such as postgresql://u:p@localhost:5432."""
+import json
+import os
+import subprocess
+import sys
+import uuid
+
+import pytest
+
+PG = os.environ.get("PENTIMENTI_TEST_PG", "").rstrip("/")
+INJECT = os.path.join(os.path.dirname(__file__), "..", "src", "pentimenti", "_inject")
+needs_pg = pytest.mark.skipif(not PG, reason="PENTIMENTI_TEST_PG is not set")
+
+
+def project(tmp_path, code, old, new, test="import app\ndef test_go():\n    app.go()\n"):
+    g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "app.py").write_text(code.replace("V", old))
+    (tmp_path / "test_app.py").write_text(test)
+    g("init", "-q"), g("add", "."), g("commit", "-qm", "1")
+    (tmp_path / "app.py").write_text(code.replace("V", new))
+
+
+def pentimenti(tmp_path, *args):
+    r = subprocess.run([sys.executable, "-m", "pentimenti", "--json", "o.json", *args], cwd=tmp_path, capture_output=True, text=True)
+    return r, json.load(open(tmp_path / "o.json")) if os.path.exists(tmp_path / "o.json") else None
+
+
+def record(tmp_path, code, notes=None):
+    """The effects one pytest run records for test_app.py, with the recorder injected as pentimenti does."""
+    (tmp_path / "app.py").write_text(code)
+    (tmp_path / "test_app.py").write_text("import app\ndef test_go():\n    app.go()\n")
+    out = tmp_path / "out"
+    out.mkdir()
+    env = dict(os.environ, PENTIMENTI_OUT=str(out), PYTHONPATH=os.path.abspath(INJECT), PYTEST_PLUGINS="pentimenti_pytest")
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_app.py"], cwd=tmp_path, env=env,
+                   check=True, capture_output=True)
+    if notes is not None:
+        notes.update({f.suffix: f.read_text() for f in out.iterdir() if f.suffix != ".jsonl"})
+    return [e for f in out.glob("*.jsonl") for line in open(f) for e in json.loads(line)["effects"]]
+
+
+SQLITE = "import sqlite3\ndef go():\n    c = sqlite3.connect(':memory:')\n    c.execute('create table t (x)')\n    c.execute('insert into t values (?)', (V,))\n"
+
+
+def test_sqlite3_without_an_orm(tmp_path):
+    project(tmp_path, SQLITE, "10", "20")
+    r, data = pentimenti(tmp_path)
+    assert "INSERT t: parameter 1 has a new value" in [e["title"] for e in data["edits"]], r.stdout
+
+
+def test_sqlite3_under_an_orm_is_recorded_once(tmp_path):
+    code = ("import sqlalchemy as sa\ndef go():\n    e = sa.create_engine('sqlite://')\n    with e.begin() as c:\n"
+            "        c.exec_driver_sql('create table t (x)')\n        c.exec_driver_sql('insert into t values (?)', (1,))\n")
+    inserts = [e for e in record(tmp_path, code) if e[0] == "sql" and "insert" in e[2]["text"].lower()]
+    assert len(inserts) == 1, inserts
+
+
+def pg_url(db="postgres"):
+    return f"{PG}/{db}"
+
+
+@needs_pg
+@pytest.mark.parametrize("driver", ["psycopg", "psycopg2", "asyncpg"])
+def test_postgresql_drivers_without_an_orm(tmp_path, driver):
+    connect = {"psycopg": "import psycopg\ndef go():\n    with psycopg.connect(URL) as c:\n        c.execute('create temp table t (x int)')\n        c.execute('insert into t values (%s)', (V,))\n",
+               "psycopg2": "import psycopg2\ndef go():\n    c = psycopg2.connect(URL)\n    cur = c.cursor()\n    cur.execute('create temp table t (x int)')\n    cur.execute('insert into t values (%s)', (V,))\n    c.close()\n",
+               "asyncpg": "import asyncio, asyncpg\nasync def a():\n    c = await asyncpg.connect(URL)\n    await c.execute('create temp table t (x int)')\n    await c.execute('insert into t values ($1)', V)\n    await c.close()\ndef go():\n    asyncio.run(a())\n"}[driver]
+    project(tmp_path, connect.replace("URL", repr(pg_url())), "10", "20")
+    r, data = pentimenti(tmp_path)
+    assert "INSERT t: parameter 1 has a new value" in [e["title"] for e in data["edits"]], r.stdout + r.stderr
+
+
+@needs_pg
+def test_psycopg_under_an_orm_is_recorded_once(tmp_path):
+    code = (f"import sqlalchemy as sa\ndef go():\n    e = sa.create_engine({pg_url().replace('postgresql://', 'postgresql+psycopg2://')!r})\n"
+            "    with e.begin() as c:\n        c.exec_driver_sql('create temp table t (x int)')\n"
+            "        c.exec_driver_sql('insert into t values (%s)', (1,))\n")
+    inserts = [e for e in record(tmp_path, code) if e[0] == "sql" and "insert" in e[2]["text"].lower()]
+    assert len(inserts) == 1, inserts
+
+
+@needs_pg
+def test_ids_do_not_depend_on_what_earlier_tests_inserted(tmp_path):
+    """A change in how many rows the first test inserts must not shift the ids the second one gets."""
+    db = "pentimenti_test_" + uuid.uuid4().hex[:8]
+    code = (f"import psycopg\nURL = {pg_url(db)!r}\n"
+            "def first():\n    with psycopg.connect(URL) as c:\n        c.execute('create table if not exists t (id serial primary key, x int)')\n"
+            "        for _ in range(V):\n            c.execute('insert into t (x) values (1)')\n"
+            "def second():\n    with psycopg.connect(URL) as c:\n        i = c.execute('insert into t (x) values (2) returning id').fetchone()[0]\n"
+            "        c.execute('select x from t where id = %s', (i,))\n")
+    test = "import app\ndef test_a():\n    app.first()\ndef test_b():\n    app.second()\n"
+    project(tmp_path, code, "1", "3", test)
+    try:
+        r, data = pentimenti(tmp_path, "--all-tests", "--fresh-db", pg_url(db))
+        assert r.returncode == 0, r.stderr
+        assert not [e for e in data["edits"] if any("test_b" in s for s in e["scenarios"])], r.stdout
+        assert [e for e in data["edits"] if any("test_a" in s for s in e["scenarios"])], r.stdout
+    finally:
+        import psycopg
+        with psycopg.connect(pg_url(), autocommit=True) as c:
+            c.execute(f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)')
+
+
+@needs_pg
+def test_fresh_db_refuses_a_database_it_did_not_create(tmp_path):
+    project(tmp_path, SQLITE, "10", "20")
+    r, _ = pentimenti(tmp_path, "--fresh-db", pg_url("postgres"))
+    assert r.returncode == 2 and "was not created by pentimenti, so it is not emptied" in r.stderr, r.stderr
+
+
+def test_fresh_db_takes_only_postgresql(tmp_path):
+    project(tmp_path, SQLITE, "10", "20")
+    r, _ = pentimenti(tmp_path, "--fresh-db", "mysql://localhost/app")
+    assert r.returncode == 2 and "takes a PostgreSQL URL" in r.stderr, r.stderr
+
+
+@needs_pg
+def test_the_report_says_whether_postgresql_runs_autovacuum(tmp_path):
+    import psycopg
+    from pentimenti.compare import compare
+    from pentimenti.report import render
+    from test_report import rec
+    code = f"import psycopg\ndef go():\n    with psycopg.connect({pg_url()!r}) as c:\n        c.execute('select 1')\n"
+    notes = {}
+    record(tmp_path, code, notes)
+    with psycopg.connect(pg_url()) as c:
+        assert notes[".pg"] == c.execute("show autovacuum").fetchone()[0]
+    runs = {"a": rec("a", {"x": 1})}
+    r = compare(runs, runs, runs)
+    r.update(base="a", head="b")
+    assert "autovacuum" not in render(r)
+    r["autovacuum"] = True
+    assert "Start the server with -c autovacuum=off" in render(r)

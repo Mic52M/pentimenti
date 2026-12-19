@@ -1,0 +1,12 @@
+{
+  "name": "pentimenti-tools",
+  "owner": { "name": "pentimenti contributors" },
+  "description": "pentimenti for Claude Code: check what a code change really does, by running the old and the new version.",
+  "plugins": [
+    {
+      "name": "pentimenti",
+      "source": "./plugin",
+      "description": "Check what a Python code change really does, and whether it matches what was claimed."
+    }
+  ]
+}
