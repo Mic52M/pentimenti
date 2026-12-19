@@ -65,7 +65,7 @@ EXPECTATIONS
  * ok test_order_without_token_is_refused (expected change in 'POST /orders: status'): 1 change observed
 ```
 
-The WebSocket is not protected (the token check is a middleware that never sees WebSockets), and a bulk discount disappeared. The full example is in [`examples/agent-claims`](examples/agent-claims).
+The WebSocket is not protected (the token check is a middleware that never sees WebSockets), and a bulk discount disappeared. The full example is in [`examples/agent-claims`](https://github.com/Mic52M/pentimenti/tree/main/examples/agent-claims).
 
 `where` is a piece of an entry title in the report, case ignored, such as `POST /orders: status` or `INSERT invoices`. A `*` stands for one path segment, as in the report's own titles: `PATCH /api/recipes/*/last-made: status`. Name the field when you can: `where="WS /live"` alone would be met by any change on that path, here the order count, even though the connection is still accepted.
 
@@ -78,7 +78,7 @@ An unmet expectation makes pentimenti exit with 1. No model judges anything: a d
 
 ## Install
 
-Python 3.10 or newer, in the same environment as your project:
+Python 3.10 or newer, on macOS or Linux (Windows is not tested), in the same environment as your project:
 
 ```bash
 pip install git+https://github.com/Mic52M/pentimenti
@@ -161,16 +161,16 @@ The report goes in a comment on the pull request, updated on every push, and in 
 
 ### With a coding agent
 
-The repository holds a Claude Code plugin, in [`plugin/`](plugin/README.md). Its skill teaches the agent to turn the claims of its own change into scenarios with expectations, run pentimenti, and report every claim the running code contradicts. When a turn changed Python code outside tests and pentimenti did not run, the plugin asks the agent once to check before it says the work is done; an option turns that off. It sends nothing anywhere: the plugin's README lists what it runs and stores.
+The repository holds a Claude Code plugin, in [`plugin/`](https://github.com/Mic52M/pentimenti/blob/main/plugin/README.md). Its skill teaches the agent to turn the claims of its own change into scenarios with expectations, run pentimenti, and report every claim the running code contradicts. When a turn changed Python code outside tests and pentimenti did not run, the plugin asks the agent once to check before it says the work is done; an option turns that off. It sends nothing anywhere: the plugin's README lists what it runs and stores.
 
 ```text
 /plugin marketplace add Mic52M/pentimenti
 /plugin install pentimenti@pentimenti-tools
 ```
 
-Other agents can follow the same steps: they are plain text in [`plugin/skills/pentimenti/SKILL.md`](plugin/skills/pentimenti/SKILL.md). For Claude Code without the plugin, copy that folder to `.claude/skills/` in your project.
+Other agents can follow the same steps: they are plain text in [`plugin/skills/pentimenti/SKILL.md`](https://github.com/Mic52M/pentimenti/blob/main/plugin/skills/pentimenti/SKILL.md). For Claude Code without the plugin, copy that folder to `.claude/skills/` in your project.
 
-The same method, tried on five commits of a real project, is in [`examples/mealie`](examples/mealie/README.md); [`examples/healthchecks`](examples/healthchecks/README.md) checks a security fix whose own tests mock the part that changed.
+The same method, tried on five commits of a real project, is in [`examples/mealie`](https://github.com/Mic52M/pentimenti/blob/main/examples/mealie/README.md); [`examples/healthchecks`](https://github.com/Mic52M/pentimenti/blob/main/examples/healthchecks/README.md) checks a security fix whose own tests mock the part that changed.
 
 ## What it records
 

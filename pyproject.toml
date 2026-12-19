@@ -19,6 +19,8 @@ classifiers = [
     "Framework :: Flask",
     "Framework :: Pytest",
     "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -31,7 +33,9 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/Mic52M/pentimenti"
+Repository = "https://github.com/Mic52M/pentimenti"
 Issues = "https://github.com/Mic52M/pentimenti/issues"
+Changelog = "https://github.com/Mic52M/pentimenti/releases"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "httpx", "sqlalchemy>=2", "requests", "flask", "fastapi", "django", "psycopg[binary]", "psycopg2-binary", "asyncpg", "pytest-xdist"]
@@ -43,7 +47,7 @@ pentimenti = "pentimenti.cli:main"
 packages = ["src/pentimenti"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml"]
+include = ["/src", "/README.md", "/LICENSE", "/pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
