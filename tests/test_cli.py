@@ -527,3 +527,20 @@ def test_the_agent_claims_example_runs_with_a_relative_python(tmp_path):
     r = subprocess.run(["sh", "examples/agent-claims/run.sh"], cwd=root, env={**os.environ, "PYTHON": rel},
                        capture_output=True, text=True, timeout=300)
     assert "2 of 3 claims not met" in r.stdout, (r.stdout[-2000:], r.stderr[-2000:])
+
+
+def test_a_condition_split_over_lines_is_watched_where_its_code_is():
+    # `if (` alone on its line holds no code, so Python never reports it ran: watching it made a
+    # condition that was evaluated show as never executed (Baby Buddy 59742df4, core/forms.py)
+    import ast
+    from pentimenti.cli import watched_statements
+    src = textwrap.dedent("""\
+        def f(fields, data):
+            for name, field in fields:
+                if (
+                    isinstance(field, float)
+                    and data.get(name)
+                ):
+                    data[name] = 1
+        """)
+    assert watched_statements(src, ast.parse(src), set(range(1, 8))) == {2, 4, 7}

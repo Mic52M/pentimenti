@@ -116,6 +116,12 @@ def _pin_randomness():
 
     os.urandom = urandom
     random._urandom = urandom
+    # random.Random() with no seed (Faker's generator among them) seeds itself from the system, not os.urandom
+    seed = random.Random.seed
+
+    def pinned(self, a=None, version=2):
+        seed(self, _prng.getrandbits(64) if a is None and self is not _prng else a, version)
+    random.Random.seed = pinned
     s = random.SystemRandom
     s.random = lambda self: _prng.random()
     s.getrandbits = lambda self, k: _prng.getrandbits(k)
@@ -724,8 +730,13 @@ def p_django_client(m):
         body = b"" if getattr(r, "streaming", False) else r.content
         cookies = [m.OutputString() for m in getattr(r, "cookies", {}).values()]
         sent = {k: v for k, v in req.items() if k == "HTTP_AUTHORIZATION"}
+        # The cookies the request carried: the client's jar already holds those the response set
+        meta = getattr(getattr(r, "wsgi_request", None), "META", None)
+        jar = {"cookie": meta["HTTP_COOKIE"]} if meta is not None and meta.get("HTTP_COOKIE") else None
+        if meta is None:
+            jar = dict(getattr(self, "cookies", {}) or {})
         _response(req.get("REQUEST_METHOD"), req.get("PATH_INFO"), r.status_code, r.headers, body, cookies,
-                  credentials=_creds({"authorization": 1} if sent else {}, cookies=dict(getattr(self, "cookies", {}) or {})))
+                  credentials=_creds({"authorization": 1} if sent else {}, cookies=jar))
 
     def failed(exc, self, *a, **req):
         emit("response", f"{req.get('REQUEST_METHOD')} {req.get('PATH_INFO')}", status=_raised(exc), body=str(exc))
@@ -817,9 +828,34 @@ def p_requests(m):
     _wrap(m.Session, "send", after=after, failed=failed)
 
 
+def _smtp_email(frm, to, msg):
+    """What smtplib sends, read as an email: recipients, subject, text, HTML and attachments."""
+    text = msg.decode("utf8", "replace") if isinstance(msg, bytes) else str(msg)
+    out = {"subject": None, "to": [to] if isinstance(to, str) else list(to), "sender": frm, "body": text}
+    head = text.split("\n", 1)[0]
+    if ":" not in head or " " in head.split(":", 1)[0]:
+        return out                      # no headers: the text is the body
+    try:
+        import email
+        from email import policy
+        m = email.message_from_string(text, policy=policy.default)
+        out["subject"] = str(m["Subject"]) if m["Subject"] is not None else None
+        plain = m.get_body(("plain",)) if m.is_multipart() else m
+        out["body"] = plain.get_content() if plain is not None else ""
+        html = m.get_body(("html",)) if m.is_multipart() else None
+        if html is not None:
+            out["html"] = html.get_content()
+        files = list(m.iter_attachments()) if m.is_multipart() else []
+        if files:
+            out["attachments"] = _attachments(files)
+    except Exception:
+        pass
+    return out
+
+
 def p_smtplib(m):
     _wrap(m.SMTP, "sendmail", before=lambda self, frm, to, msg, *a, **k: emit(
-        "email", "smtp", sender=frm, to=to, body=msg))
+        "email", "email", **_smtp_email(frm, to, msg)))
 
 
 def p_werkzeug(m):

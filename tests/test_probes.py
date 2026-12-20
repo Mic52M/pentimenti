@@ -29,7 +29,7 @@ CASES = {
     "file": ("def go():\n    open('V.txt', 'w').write('x')", "V", "one", "two", "write two.txt now also happens"),
     "process": ("import subprocess, sys\ndef go():\n    subprocess.run(['echo', 'V'], capture_output=True)", "V", "one", "two", "echo: argv[]"),
     "smtplib": ("import smtplib\nfrom unittest import mock\ndef go():\n    s = smtplib.SMTP()\n    with mock.patch.object(s, 'ehlo_or_helo_if_needed'), mock.patch.object(s, 'mail', return_value=(250, b'')), mock.patch.object(s, 'rcpt', return_value=(250, b'')), mock.patch.object(s, 'data', return_value=(250, b'')):\n        s.sendmail('a@x.y', ['V@x.y'], 'hi')",
-                "V", "bob", "eve", "smtp: to[]"),
+                "V", "bob", "eve", "email to bob@x.y: to[]"),
     "mock_keyword": ("from unittest import mock\ndef go():\n    send = mock.Mock(name='send')\n    send('http://x', headers={'X-Foo': V}, kind=1, args=2)",
                      "V", "'a\\nb'", "'a b'", "send: headers"),
     "flask": ("from flask import Flask\napp = Flask('x')\n@app.get('/total')\ndef total():\n    return {'total': V}\ndef go():\n    app.test_client().get('/total')",

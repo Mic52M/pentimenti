@@ -655,6 +655,16 @@ def test_random_base64_with_a_random_count_of_slashes_and_pluses_is_ignored():
     assert titles(one, two, three) == []
     four = rec(resp("/x", {"sent": f"{{'encrypted_value': '{blobs[2]}', 'key_id': '9999'}}"}))
     assert titles(one, two, four) == ["GET /x: sent"]
+    # A length that needs no padding, and no + by chance: one blob in five (CTFd)
+    five = rec(resp("/x", {"sent": "{'encrypted_value': 'EwORErpb9HLeXG/k3QzVbN1aTqLw0Ys7JcUoHfPdR2mXi8nA6KgEtyB4ZWvjS1lC', 'key_id': '1234'}"}))
+    assert titles(one, two, five) == []
+    # URL-safe base64 (Django's session data) is one word with its - and _, however many fall in it
+    import base64, os
+    sessions = {norm("'." + base64.urlsafe_b64encode(os.urandom(120)).decode().rstrip("=") + ":1vXyZq:sig'")
+                for _ in range(200)}
+    assert len(sessions) == 1, sessions
+    assert norm("see /usr/local/lib/python3.12/site-packages/django/db/models/base.py") == \
+        "see /usr/local/lib/python3.12/site-packages/django/db/models/base.py"
 
 
 def test_a_file_written_twice_is_the_same_as_once():
@@ -664,3 +674,12 @@ def test_a_file_written_twice_is_the_same_as_once():
     twice = rec(("file", "write ./logs/app.log", {}), ("file", "write ./logs/app.log", {}))
     assert titles(once, once, twice) == [] and titles(twice, twice, once) == []
     assert titles(once, once, rec()) == ["write ./logs/app.log no longer happens"]
+
+
+def test_the_time_inside_a_flask_signed_value_is_masked():
+    # itsdangerous signs payload.timestamp.signature, the timestamp as base64 of the epoch second:
+    # two runs a second apart differ there only. Seen in CTFd's session state on the setup page.
+    one = norm('STATE = ".eJwlzjEOwjAMQNG7ZGaIncS2eolYDH46GcZB.ayZfRg.tFYxuXlb9Rh3D8jVKoOm1wFxXdM"')
+    two = norm('STATE = ".eJwlzjEOwjAMQNG7ZGaIncS2eolYDH46GcZB.ayZfRw.tFYxuXlb9Rh3D8jVKoOm1wFxXdM"')
+    assert one == two and "<time>" in one, (one, two)
+    assert norm("version.ayZfRg.notes") == "version.ayZfRg.notes"     # no signature after it: left alone

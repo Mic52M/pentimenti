@@ -10,7 +10,7 @@ Read `docs/CONTEXT.md` before proposing new directions or features: it says what
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # on macOS inside iCloud: venv in ~/.venvs/pentimenti, .venv is a link
-.venv/bin/python -m pytest -q          # 230 tests, about 80 seconds (PostgreSQL tests run with PENTIMENTI_TEST_PG)
+.venv/bin/python -m pytest -q          # 235 tests, about 80 seconds (PostgreSQL tests run with PENTIMENTI_TEST_PG)
 .venv/bin/pentimenti HEAD HEAD            # noise check: must say "No change observed"
 ```
 

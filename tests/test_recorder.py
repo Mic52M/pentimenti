@@ -89,6 +89,32 @@ def test_credentials_are_sent_with_an_authorization_header_or_a_cookie():
     assert rec._creds({}, cookies={"sessionid": "1"}) == "sent"
 
 
+def test_a_cookie_the_response_sets_is_not_counted_as_sent_with_the_request(monkeypatch):
+    # Django's test client stores the response's cookies before the recorder sees it: the first
+    # request of a login carried nothing, though the client's jar holds a session afterwards.
+    from django.conf import settings
+    if not settings.configured:
+        settings.configure()
+    from django.http import HttpResponse
+    from django.test import client
+    got = []
+    monkeypatch.setattr(rec, "emit", lambda kind, ident, **f: got.append(f))
+
+    def answer(self, **req):
+        sent = client.WSGIRequest(self._base_environ(**req))      # built before the answer, as Django does
+        r = HttpResponse("ok")
+        r.set_cookie("sessionid", "s" * 32)
+        self.cookies.update(r.cookies)
+        r.wsgi_request = sent
+        return r
+    monkeypatch.setattr(client.Client, "request", answer)
+    rec.p_django_client(client)
+    c = client.Client()
+    c.get("/api/")
+    c.get("/api/")
+    assert [g["credentials"] for g in got] == ["none", "sent"], got
+
+
 def test_the_html_part_of_an_email_is_recorded(monkeypatch):
     from django.conf import settings
     if not settings.configured:
@@ -126,3 +152,31 @@ def test_os_system_and_the_environment_given_to_a_process_are_recorded(monkeypat
     kind, ident, f = got[1]
     assert f["env"]["NAME"] == "db backup" and "s3cret" not in str(f) and "API_TOKEN" in f["env"], f
     assert "PATH" not in f["env"], f            # inherited unchanged: not the code's doing
+
+
+def test_a_raw_smtp_message_is_recorded_like_any_email():
+    # smtplib gets the whole message as text: read its headers, so the report names the email
+    # by recipients and subject, as it does for Django's, and a claim about an email finds it.
+    from email.message import EmailMessage
+    m = EmailMessage()
+    m["Subject"], m["From"], m["To"] = "Your flag was accepted", "ctf@x.io", "user@x.io"
+    m.set_content("Well done")
+    m.add_alternative("<p>Well done</p>", subtype="html")
+    e = rec._smtp_email("ctf@x.io", ["user@x.io"], m.as_string())
+    assert e == {"subject": "Your flag was accepted", "to": ["user@x.io"], "sender": "ctf@x.io",
+                 "body": "Well done\n", "html": "<p>Well done</p>\n"}, e
+    assert rec._smtp_email("a@x.y", "b@x.y", "hi") == {"subject": None, "to": ["b@x.y"], "sender": "a@x.y", "body": "hi"}
+
+
+def test_a_random_generator_made_without_a_seed_is_pinned_too(tmp_path):
+    # random.Random() and Faker's own generator seed themselves from the system, not from os.urandom:
+    # fake data made outside a scenario (Django's setUpClass) differed run to run (Baby Buddy)
+    import os, subprocess, sys
+    inject = os.path.join(os.path.dirname(rec.__file__))
+    env = dict(os.environ, PYTHONPATH=inject, PENTIMENTI_OUT=str(tmp_path), PENTIMENTI_SEED="1")
+    code = "import random; print(random.Random().random(), random.Random(5).random())"
+    runs = {subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
+            for _ in range(2)}
+    assert len(runs) == 1, runs
+    import random
+    assert runs.pop().split()[1] == str(random.Random(5).random())      # a seed given is kept

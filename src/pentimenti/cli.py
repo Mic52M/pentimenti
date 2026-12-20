@@ -272,6 +272,35 @@ def changed_files(v, base, head):
                    and f not in v.scenarios and f not in v.copy})
 
 
+def _code_lines(src):
+    """Lines that hold code Python runs: `if (` alone on a line holds none and never reports running."""
+    found, todo = set(), [compile(src, "<changed>", "exec")]
+    while todo:
+        c = todo.pop()
+        found.update(n for _, _, n in c.co_lines() if n)
+        todo.extend(k for k in c.co_consts if hasattr(k, "co_lines"))
+    return found
+
+
+def watched_statements(src, tree, wanted):
+    """For each statement inside a function whose first lines changed, the first of them that holds code."""
+    code, keep = _code_lines(src), set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for s in ast.walk(fn):
+                if s is fn or not isinstance(s, ast.stmt) or isinstance(s, (ast.Global, ast.Nonlocal)):
+                    continue
+                if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant):
+                    continue            # docstring
+                if isinstance(s, ast.Try) or type(s).__name__ == "TryStar":
+                    continue
+                head_end = s.body[0].lineno - 1 if getattr(s, "body", None) and isinstance(s.body, list) else s.end_lineno
+                head = range(s.lineno, max(s.lineno, head_end) + 1)
+                if wanted & set(head):
+                    keep.add(next((n for n in head if n in code), s.lineno))
+    return keep
+
+
 def changed_lines(v, base, head):
     """Changed lines of head that sit inside a function and start a statement."""
     args = ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", base] + ([head] if head else [])
@@ -295,19 +324,7 @@ def changed_lines(v, base, head):
             tree = ast.parse(src)
         except (Stop, OSError, SyntaxError, UnicodeDecodeError):
             continue
-        keep = set()
-        for fn in ast.walk(tree):
-            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for s in ast.walk(fn):
-                    if s is fn or not isinstance(s, ast.stmt) or isinstance(s, (ast.Global, ast.Nonlocal)):
-                        continue
-                    if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant):
-                        continue            # docstring
-                    if isinstance(s, ast.Try) or type(s).__name__ == "TryStar":
-                        continue
-                    head_end = s.body[0].lineno - 1 if getattr(s, "body", None) and isinstance(s.body, list) else s.end_lineno
-                    if wanted & set(range(s.lineno, max(s.lineno, head_end) + 1)):
-                        keep.add(s.lineno)
+        keep = watched_statements(src, tree, wanted)
         if keep:
             result[f] = sorted(keep)
     return result
