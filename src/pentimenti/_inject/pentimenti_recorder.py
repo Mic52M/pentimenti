@@ -917,11 +917,39 @@ def p_starlette_ws(m):
 
 
 def p_mock(m):
+    # A mock given to patch() unnamed is named by what it stands in for, as one patch() makes itself is
+    patched = {}
+
+    def name(mock):
+        own, root = mock._extract_mock_name(), mock
+        while root._mock_new_parent is not None:
+            root = root._mock_new_parent
+        stands_for = patched.get(id(root))
+        if stands_for and stands_for[0] is root and (own == "mock" or own.startswith("mock.")):
+            return stands_for[1] + own[len("mock"):]
+        return own
+
     def before(self, /, *a, **k):
         named = {(n + "=" if n in ("args", "kind", "ident") else n): repr(v) for n, v in sorted(k.items())}
-        emit("mock", self._extract_mock_name(), args=[repr(x) for x in a], **named)
+        emit("mock", name(self), args=[repr(x) for x in a], **named)
+
+    def entered(r, self, *a, **k):
+        new = self.new
+        if isinstance(new, m.NonCallableMock) and new._mock_name is None and new._mock_new_parent is None:
+            try:
+                target = self.getter()
+                owner = getattr(target, "__name__", None) or type(target).__name__
+            except Exception:
+                return
+            patched[id(new)] = (new, f"{owner}.{self.attribute}")
+
+    def left(self, *a, **k):
+        if patched.get(id(self.new), (None,))[0] is self.new:
+            del patched[id(self.new)]
 
     _wrap(m.CallableMixin, "_mock_call", before=before)
+    _wrap(m._patch, "__enter__", after=entered)
+    _wrap(m._patch, "__exit__", before=left)
 
 
 def p_unittest(m):
