@@ -190,7 +190,7 @@ The same method, tried on five commits of a real project, is in [`examples/meali
 | Responses of your app | Django test client, Starlette/FastAPI `TestClient`, httpx ASGI transport, Werkzeug/Flask client: status, body, redirect target, cookies, the headers that change what a client does (auth, CORS, security, cache), and whether the request carried credentials |
 | WebSocket | Starlette/FastAPI `TestClient`: handshake accepted or refused, messages sent back, close code |
 | Database | Django ORM, SQLAlchemy |
-| Outgoing HTTP | httpx, requests: address, query, body, a fingerprint of each request header, status |
+| Outgoing HTTP | httpx, requests, urllib.request and http.client: address, query, body, a fingerprint of each request header, status |
 | Email | Django (the HTML part too, and attachments by name, type and size), smtplib |
 | Mocked calls | `unittest.mock` |
 | Files and processes | Python audit events: files written, moved and deleted; programs run by `subprocess` or `os.system`, with their arguments and the environment variables the code sets (values of names with `token`, `secret`, `key`, `password` and the like as fingerprints) |

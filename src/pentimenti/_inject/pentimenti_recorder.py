@@ -828,6 +828,32 @@ def p_requests(m):
     _wrap(m.Session, "send", after=after, failed=failed)
 
 
+def p_http_client(m):
+    """http.client, and urllib.request on top of it. urllib3 (under requests) overrides `request`, so
+    its calls leave nothing to report here and are recorded once, by the requests probe."""
+    from urllib.parse import urlsplit
+
+    def emit_call(self, status):
+        method, url, body, headers = self.__dict__.pop("_pentimenti_call")
+        u = urlsplit(url)
+        emit("http", f"{method} {self.host}{u.path or '/'}", query=u.query, status=status, body=body,
+             headers=_sent(headers or {}))
+
+    def before(self, method, url, body=None, headers=None, **k):
+        self._pentimenti_call = (method, url, body, headers)
+
+    def failed(exc, self, *a, **k):
+        if "_pentimenti_call" in self.__dict__:
+            emit_call(self, _raised(exc))
+
+    def after(r, self, *a, **k):
+        if "_pentimenti_call" in self.__dict__:
+            emit_call(self, r.status)
+
+    _wrap(m.HTTPConnection, "request", before=before, failed=failed)
+    _wrap(m.HTTPConnection, "getresponse", after=after, failed=failed)
+
+
 def _smtp_email(frm, to, msg):
     """What smtplib sends, read as an email: recipients, subject, text, HTML and attachments."""
     text = msg.decode("utf8", "replace") if isinstance(msg, bytes) else str(msg)
@@ -965,6 +991,7 @@ PROBES = {
     "httpx2._client": p_httpx,
     "requests.sessions": p_requests,
     "smtplib": p_smtplib,
+    "http.client": p_http_client,
     "werkzeug.test": p_werkzeug,
     "unittest.mock": p_mock,
     "starlette.testclient": p_starlette_ws,

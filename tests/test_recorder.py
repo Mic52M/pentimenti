@@ -180,3 +180,41 @@ def test_a_random_generator_made_without_a_seed_is_pinned_too(tmp_path):
     assert len(runs) == 1, runs
     import random
     assert runs.pop().split()[1] == str(random.Random(5).random())      # a seed given is kept
+
+
+def test_a_call_made_with_the_standard_library_is_recorded_once(monkeypatch):
+    # urllib.request and http.client went unrecorded (Baby Buddy's webhooks); requests goes through
+    # urllib3, itself built on http.client, and must still show once
+    import http.client, threading, urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import requests
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(201)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/hook?x=1"
+    got = []
+    monkeypatch.setattr(rec, "emit", lambda kind, ident, **f: got.append((kind, ident, f.get("status"), f.get("body"))))
+    monkeypatch.setattr(http.client.HTTPConnection, "request", http.client.HTTPConnection.request)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", http.client.HTTPConnection.getresponse)
+    monkeypatch.setattr(requests.Session, "send", requests.Session.send)
+    rec.p_http_client(http.client)
+    rec.p_requests(requests.sessions)
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, data=b'{"a":1}', method="POST")).read()
+        requests.post(url, data=b'{"b":2}')
+        try:
+            urllib.request.urlopen("http://127.0.0.1:1/down", timeout=2)
+        except OSError:
+            pass
+    finally:
+        server.shutdown()
+    assert got == [("http", "POST 127.0.0.1/hook", 201, b'{"a":1}'), ("http", "POST 127.0.0.1/hook", 201, b'{"b":2}'),
+                   ("http", "GET 127.0.0.1/down", "raised ConnectionRefusedError", None)], got

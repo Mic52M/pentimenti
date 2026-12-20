@@ -17,7 +17,9 @@ _RULES = [(re.compile(p), s) for p, s in [
     (r":1[a-zA-Z0-9]{5}:(?=[\w-]{16,})", ":<time>:"),
     (r"(:<time>:)[\w-]{20,}", r"\1<token>"),
     (r'(File "[^"]+", line )\d+', r"\1<n>"),
-    (r"(/tmp/|/var/folders/)[^\s'\",)]+", r"\1<tmp>"),
+    # A temporary folder: its root, and the folder made in it for the run, vary; what follows names the file
+    (r"((?:/private)?/var/folders/)[^/\s'\",)]+/[^/\s'\",)]+/[A-Z]/[^/\s'\",)]+|(/tmp/)[^/\s'\",)]+", r"\1\2<tmp>"),
+    (r"(<tmp>/(?:[^/\s'\",)]+/)*?)pytest-\d+\b", r"\1pytest-<n>"),
     (r"\btmp[a-z0-9_]{8}\b", "tmp<random>"),          # names made by tempfile, anywhere
 ]]
 _SIGNED = re.compile(r"\.?(?:<token>|e30|[\w-]+):<time>(?=:<token>)")

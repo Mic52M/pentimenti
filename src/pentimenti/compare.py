@@ -934,6 +934,12 @@ def _matches(where, title):
     return re.search(rx, title, re.I) is not None
 
 
+def _names(sc):
+    """What a scenario did, by the names the report gives effects, to tell whether `where` names any of it."""
+    return {_where(o) for o in sc.other} | {o.name for o in sc.other} | {sql_label(q.text) for q in sc.sql} | \
+        {q.text for q in sc.sql}
+
+
 def check_expectations(A, N, edits, broken, fixed, missing):
     """Each declared expectation against what was observed. Facts only: changed or not, and where."""
     out = []
@@ -957,6 +963,8 @@ def check_expectations(A, N, edits, broken, fixed, missing):
             detail = (f"{len(hits)} change{'s' * (len(hits) != 1)} observed"
                       if ok else "expected a change" + (f" matching {x['where']!r}" if where else "") + ", none observed"
                       + (f" (other changes: {_titles(mine)})" if mine and where else ""))
+        elif where and not hits and not status and not any(_matches(where, t) for t in _names(A[name]) | _names(N[name])):
+            ok, detail = False, f"not checked: nothing matching {x['where']!r} happened on either version"
         else:
             ok = not hits and not status
             detail = "no change observed" if ok else (

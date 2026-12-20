@@ -683,3 +683,25 @@ def test_the_time_inside_a_flask_signed_value_is_masked():
     two = norm('STATE = ".eJwlzjEOwjAMQNG7ZGaIncS2eolYDH46GcZB.ayZfRw.tFYxuXlb9Rh3D8jVKoOm1wFxXdM"')
     assert one == two and "<time>" in one, (one, two)
     assert norm("version.ayZfRg.notes") == "version.ayZfRg.notes"     # no signature after it: left alone
+
+
+def test_same_where_nothing_matching_ran_on_either_version_is_not_met():
+    # "the receiver gets the same request" passed with no request made on either side: nothing was checked
+    a = rec_x({"what": "same", "where": "POST 127.0.0.1/hook"}, resp("/api/endpoints/", {"detail": "x"}, 404, "POST"))
+    x = compare(a, a, a)["expectations"][0]
+    assert not x["ok"] and x["detail"] == ("not checked: nothing matching 'POST 127.0.0.1/hook' happened on either "
+                                           "version"), x
+    b = rec_x({"what": "same", "where": "POST /api/endpoints/"}, resp("/api/endpoints/", {"detail": "x"}, 404, "POST"))
+    assert compare(b, b, b)["expectations"][0]["ok"]
+    c = rec_x({"what": "same", "where": "tracking"}, sql("INSERT INTO tracking (ip) VALUES (?)", 1))
+    assert compare(c, c, c)["expectations"][0]["ok"]        # a write that ran the same is checked
+
+
+def test_a_path_in_a_temporary_folder_keeps_its_name():
+    # The whole path was masked: "write /var/folders/* no longer happens" named no file (CTFd 8d78a98d)
+    mac = "/var/folders/xh/5s9kp1bs4sbg6g9sz8r9rhgm0000gn/T/ctfd-s-o6__8z0i/escaped.txt"
+    assert norm(mac) == "/var/folders/<tmp>/escaped.txt"
+    assert norm("/private" + mac.replace("o6__8z0i", "k2j9a_0q")) == "/private/var/folders/<tmp>/escaped.txt"
+    assert norm("/tmp/pytest-of-ci/pytest-12/test_x0/out.csv") == "/tmp/<tmp>/pytest-<n>/test_x0/out.csv"
+    assert norm("/tmp/tmpab3_9xk2/a b") == "/tmp/<tmp>/a b"
+    assert norm("open('/tmp/report.txt')") == "open('/tmp/<tmp>')"
