@@ -1,7 +1,11 @@
 import io
+import json
 import os
+import subprocess
 import sys
 import zipfile
+
+import pytest
 
 os.environ.setdefault("PENTIMENTI_OUT", os.path.join(os.path.dirname(__file__), "_unused"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "pentimenti", "_inject"))
@@ -222,8 +226,6 @@ def test_a_call_made_with_the_standard_library_is_recorded_once(monkeypatch):
 
 def _run(tmp_path, body, setup=""):
     """The effects of a pytest file, as (text, undone), recorded in a process of its own."""
-    import json
-    import subprocess
     (tmp_path / "test_x.py").write_text(setup + body)
     inject = os.path.dirname(rec.__file__)
     env = {**os.environ, "PYTHONPATH": inject, "PENTIMENTI_OUT": str(tmp_path / "out")}
@@ -289,7 +291,6 @@ def test_a_fixture_that_rolls_back(undone_after):
 
 
 def test_django_writes_undone_by_a_rollback_are_marked(tmp_path):
-    import pytest
     pytest.importorskip("django")
     out = _run(tmp_path, '''
 class Scenarios:
@@ -367,3 +368,48 @@ def test_statements():
     c.execute(INS); c.rollback()
 ''')
     assert out == {"test_methods": [False, True], "test_with": [False, True], "test_statements": [False, False, True, False]}
+
+
+STREAM = """from flask import Flask
+app = Flask(__name__)
+pulled = []
+@app.get('/endless')
+def endless():
+    def gen():
+        while len(pulled) < 100000:     # a stream read ahead fails the test instead of never ending
+            pulled.append(1)
+            yield 'V event;'
+    return app.response_class(gen(), mimetype='text/event-stream')
+@app.get('/export')
+def export():
+    return app.response_class((f'row {i} V;' for i in range(3)), mimetype='text/csv')
+"""
+STREAM_TESTS = """import app
+get = lambda path: app.app.test_client().get(path)
+def test_not_read():
+    app.pulled.clear()
+    assert get('/endless').status_code == 200
+    assert len(app.pulled) <= 1     # the test client reads the first piece itself
+def test_read_in_part():
+    r = get('/endless')
+    next(r.response), next(r.response)
+    r.close()
+def test_read_whole():
+    assert get('/export').text.startswith('row 0')
+"""
+
+
+def test_a_streamed_response_is_recorded_as_far_as_the_test_reads_it(tmp_path):
+    pytest.importorskip("flask")
+    g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "app.py").write_text(STREAM.replace("V", "old"))
+    (tmp_path / "test_app.py").write_text(STREAM_TESTS)
+    g("init", "-q"), g("add", "."), g("commit", "-qm", "1")
+    (tmp_path / "app.py").write_text(STREAM.replace("V", "new"))
+    r = subprocess.run([sys.executable, "-m", "pentimenti", "--json", "o.json"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    data = json.load(open(tmp_path / "o.json"))
+    assert not data["broken"] and not data["failing_base"], r.stdout
+    edits = {e["title"]: e for e in data["edits"]}
+    assert set(edits) == {"GET /endless: body", "GET /export: body"}, r.stdout
+    assert "new event;new event;" in json.dumps(edits["GET /endless: body"]), edits

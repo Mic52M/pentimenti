@@ -248,9 +248,10 @@ On Mealie commit 73de46a, which stops creating a placeholder ingredient and step
 - On PostgreSQL, rows that a query without `ORDER BY` returns can still come in another order when the program writes from several threads.
 - HTML responses are shown as the text a person reads, without head, scripts and navigation. Binary responses are compared by size, except zip files, which are compared by the names and text of their files.
 - Only a fixed list of response headers is recorded. Cookie values of 16 characters or more are masked (they are session tokens), so only their name and attributes are compared.
+- A streamed response (Flask, with no `Content-Length`) is recorded as far as the test reads it. The body of Django's `StreamingHttpResponse` is not recorded.
 - WebSockets are recorded only through Starlette's test client (not Django Channels).
 - A change that should have happened and did not is invisible, unless the scenario declares it with `pentimenti.expect("change")`.
-- Values learned as random are masked, so a real change in the same value can be missed. A measured duration (a `timedelta`, or a name with `duration`, `elapsed`, `latency`, `took`, `_ms` or `millis`) that moves by less than 1% is ignored, and a `timedelta` that moves by less than 10 ms too. The same goes for names made by `tempfile` (`tmp` and 8 letters or digits) and for epoch timestamps in seconds or milliseconds (2020 to 2033), in text and in JSON numbers.
+- Values learned as random are masked, so a real change in the same value can be missed. A measured duration (a `timedelta`, or a name with `duration`, `elapsed`, `latency`, `took`, `_ms` or `millis`) that moves by less than 1% is ignored, and a `timedelta`, or its text such as `0:00:00.000015`, that moves by less than 10 ms too. Two durations in whole seconds are always compared. The same goes for names made by `tempfile` (`tmp` and 8 letters or digits) and for epoch timestamps in seconds or milliseconds (2020 to 2033), in text and in JSON numbers.
 
 ## License
 

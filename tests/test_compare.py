@@ -748,3 +748,27 @@ def test_transaction_statements_are_not_writes():
     a = rec(sql(INS, 1))
     out = compare(a, a, rec(sql("BEGIN"), sql(INS, 1), sql('ROLLBACK TO SAVEPOINT "s1_x1"')))["edits"]
     assert out and all(e.is_read for e in out), [e.title for e in out]
+
+
+def test_a_measured_duration_in_text_that_jitters_is_not_a_change():
+    page = lambda v: rec(resp("/x", {"duration": v}))
+    for a, n in (("0:00:00.000015", "0:00:00.000022"), ("1 day, 0:00:00.000015", "1 day, 0:00:00.000022")):
+        assert titles(page(a), page(a), page(n)) == []
+    assert titles(page("0:00:00.000015"), page("0:00:00.000015"), page("0:00:01.000015")) == ["GET /x: duration"]
+
+
+def test_a_small_change_between_whole_seconds_is_not_jitter():
+    page = lambda v: rec(resp("/x", {"duration": v}))
+    assert titles(page("0:30:00"), page("0:30:00"), page("0:30:15")) == ["GET /x: duration"]
+    call = lambda v: rec(("mock", "t.set", {"args": [v]}))
+    a = call("datetime.timedelta(seconds=1800)")
+    assert titles(a, a, call("datetime.timedelta(seconds=1815)")) != []
+
+
+def test_microseconds_stored_for_a_duration_are_read_as_one():
+    t = 'INSERT INTO "core_sleep" ("child_id", "duration") VALUES (%s, %s)'
+    row = lambda us, child=1: rec(("sql", "", {"text": t, "params": [str(child), str(us)], "spans": [["duration", us]]}))
+    assert titles(row(15), row(15), row(22)) == []
+    assert titles(row(15), row(15), row(15, child=2)) == ["INSERT core_sleep: child_id has a new value"]
+    # 30 minutes in microseconds look like a date in epoch seconds, which is masked
+    assert titles(row(1_800_000_000), row(1_800_000_000), row(1_900_000_000)) == ["INSERT core_sleep: duration has a new value"]

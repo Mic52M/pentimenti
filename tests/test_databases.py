@@ -188,3 +188,30 @@ def test_postgresql_writes_undone_by_a_rollback_are_marked(tmp_path, driver):
     effects = record(tmp_path, UNDONE[driver].replace("URL", repr(pg_url())))
     got = [bool(e[2].get("undone")) for e in effects if e[0] == "sql" and e[2]["text"].startswith("insert")]
     assert got == [False, True, False]
+
+
+def test_a_duration_django_stores_in_sqlite_is_recorded_as_one(tmp_path):
+    pytest.importorskip("django")
+    code = """import datetime, django
+from django.conf import settings
+settings.configure(DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}, INSTALLED_APPS=[])
+django.setup()
+from django.db import connection, models
+class Nap(models.Model):
+    duration = models.DurationField()
+    class Meta:
+        app_label = 'app'
+def go():
+    with connection.schema_editor() as e:
+        e.create_model(Nap)
+    Nap.objects.create(duration=datetime.timedelta(V))
+    Nap.objects.update(duration=datetime.timedelta(V))
+"""
+    project(tmp_path, code, "microseconds=15", "microseconds=22")
+    r, data = pentimenti(tmp_path)
+    assert data["edits"] == [] and not data["broken"], r.stdout
+    (tmp_path / "app.py").write_text(code.replace("V", "minutes=30"))
+    r, data = pentimenti(tmp_path)
+    assert {e["title"] for e in data["edits"]} == {"INSERT app_nap: duration has a new value",
+                                                  "UPDATE app_nap: duration has a new value"}, r.stdout
+    assert "timedelta" in r.stdout, r.stdout

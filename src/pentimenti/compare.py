@@ -6,6 +6,7 @@ import difflib
 import json
 import re
 from collections import Counter, defaultdict
+from datetime import timedelta
 from dataclasses import dataclass, field
 
 from .normalize import norm
@@ -191,13 +192,15 @@ ELAPSED = re.compile(r"duration|elapsed|latency|took|_ms$|millis|time", re.I)
 MEASURED = re.compile(r"duration|elapsed|latency|took|_ms$|millis", re.I)
 
 
-_TD = re.compile(r"^datetime\.timedelta\(((?:\w+=-?\d+(?:, )?)*)\)$")
+_TD = re.compile(r"^datetime\.timedelta\(((?:\w+=-?\d+(?:, )?)*|0)\)$")
+_HMS = re.compile(r"^(?:(-?\d+) (?:days?, )?)?(\d+):(\d\d):(\d\d(?:\.\d{1,6})?)$")     # str() of a timedelta, or Django's
 
 
 def _seconds(v):
     m = _TD.match(str(v))
     if not m:
-        return None
+        m = _HMS.match(str(v))
+        return m and int(m[1] or 0) * 86400 + int(m[2]) * 3600 + int(m[3]) * 60 + float(m[4])
     parts = dict((k, int(x)) for k, x in re.findall(r"(\w+)=(-?\d+)", m[1]))
     return parts.get("days", 0) * 86400 + parts.get("seconds", 0) + parts.get("microseconds", 0) / 1e6
 
@@ -206,6 +209,8 @@ def _jitter(name, p, q):
     """A measured duration that moved by less than 1%: the clock ticks while the tests run."""
     a, b = _seconds(p), _seconds(q)
     if a is not None and b is not None:         # a timedelta is a duration whatever its name
+        if a % 1 == 0 and b % 1 == 0:           # whole seconds were chosen by someone, not read from a clock
+            return False
         return a != b and abs(a - b) <= max(0.01 * max(abs(a), abs(b)), 0.01)     # 1%, or 10 ms
     try:
         a, b = float(p), float(q)
@@ -214,7 +219,7 @@ def _jitter(name, p, q):
     return bool(MEASURED.search(name)) and abs(a - b) <= 0.01 * max(abs(a), abs(b))
 
 
-CLOCKY = re.compile(r"^(<time>|<timestamp>|-?\d+(\.\d+)?)$")
+CLOCKY = re.compile(r"^(<time>|<timestamp>|-?\d+(\.\d+)?|datetime\.timedelta\(.*\))$")
 
 
 class Sql:
@@ -224,6 +229,10 @@ class Sql:
     def __init__(self, f):
         self.text = sql_text(f["text"])
         self.params = [norm(str(p)) for p in f["params"]]
+        if f.get("spans"):          # microseconds, where the database has no type for a duration
+            spans = {(c, str(v)) for c, v in f["spans"]}
+            self.params = [repr(timedelta(microseconds=int(raw))) if (c, str(raw)) in spans else p
+                           for c, raw, p in zip(param_names(self.text, len(self.params)), f["params"], self.params)]
         self.wild = set()
         self.undone = bool(f.get("undone"))
 

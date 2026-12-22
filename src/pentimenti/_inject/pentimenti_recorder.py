@@ -582,6 +582,9 @@ def p_django_db(m):
             try:
                 _django_pg(self)
                 effect = _sql(sql, a[0] if a else k.get("params", k.get("param_list")), _many)
+                spans, _spans.seen = getattr(_spans, "seen", None), []
+                if spans and effect is not None:
+                    effect["spans"] = spans
                 if self.db.in_atomic_block or not self.db.autocommit:
                     _wrote(self.db, effect, sql)
             except Exception:
@@ -594,6 +597,27 @@ def p_django_db(m):
 
         wrapper.__name__, wrapper.__wrapped__ = name, orig
         setattr(m.CursorWrapper, name, wrapper)
+
+
+# Without a type for durations (SQLite, MySQL) Django sends whole microseconds: noted with their column,
+# or nothing would tell them from any other number.
+_spans = threading.local()
+
+
+def p_django_durations(m):
+    orig = m.DurationField.get_db_prep_value
+
+    def get_db_prep_value(self, value, connection, prepared=False):
+        out = orig(self, value, connection, prepared)
+        try:
+            if type(out) is int:
+                _spans.seen = (getattr(_spans, "seen", None) or [])[-99:] + [[self.column, out]]
+        except Exception:
+            pass
+        return out
+
+    get_db_prep_value.__wrapped__ = orig
+    m.DurationField.get_db_prep_value = get_db_prep_value
 
 
 def p_django_transactions(m):
@@ -861,8 +885,8 @@ def _response(method, path, status, headers, body, cookies=(), credentials=None)
     jar.update(_cookie(c) for c in cookies)
     if jar:
         picked["set-cookie"] = jar
-    emit("response", f"{method} {path}", status=status, type=h.get("content-type"), location=h.get("location"),
-         headers=picked, body=body, **({"credentials": credentials} if credentials else {}))
+    return emit("response", f"{method} {path}", status=status, type=h.get("content-type"), location=h.get("location"),
+                headers=picked, body=body, **({"credentials": credentials} if credentials else {}))
 
 
 def p_django_client(m):
@@ -1102,10 +1126,58 @@ def p_smtplib(m):
         "email", "email", **_smtp_email(frm, to, msg)))
 
 
+class _Tee:
+    """The body of a streamed response, noted in its effect as the test reads it. Nothing is read ahead: a stream
+    of events never ends, and what the app does while it streams must happen when the test asks for it."""
+    limit = 1 << 20
+
+    def __init__(self, body, effect):
+        self._body, self._next, self._effect, self._seen = body, iter(body).__next__, effect, bytearray()
+
+    def __getattr__(self, name):
+        return getattr(self._body, name)
+
+    def __iter__(self):
+        return self
+
+    def _note(self):
+        try:
+            self._effect["body"] = _plain(bytes(self._seen))
+        except Exception:
+            pass
+
+    def __next__(self):
+        try:
+            chunk = self._next()
+        except StopIteration:
+            self._note()
+            raise
+        if len(self._seen) < self.limit:
+            try:
+                self._seen += chunk.encode() if isinstance(chunk, str) else chunk
+                if len(self._seen) <= MAX_TEXT:
+                    self._note()
+            except Exception:
+                pass
+        return chunk
+
+    def close(self):
+        if self._seen:
+            self._note()
+        close = getattr(self._body, "close", None)
+        if close:
+            close()
+
+
 def p_werkzeug(m):
     def after(r, self, *a, **k):
         q = r.request
-        _response(q.method, q.path, r.status_code, r.headers, r.get_data(), credentials=_creds(q.headers))
+        endless = not r.is_sequence and "content-length" not in r.headers and q.method != "HEAD" \
+            and r.status_code >= 200 and r.status_code not in (204, 304)
+        effect = _response(q.method, q.path, r.status_code, r.headers, "<stream not read by the test>" if endless
+                           else r.get_data(), credentials=_creds(q.headers))
+        if endless and effect is not None:
+            r.response = _Tee(r.response, effect)
 
     def failed(exc, self, *a, **k):
         from urllib.parse import urlsplit
@@ -1231,6 +1303,7 @@ def p_unittest(m):
 PROBES = {
     "django.db.backends.utils": p_django_db,
     "django.db.backends.base.base": p_django_transactions,
+    "django.db.models.fields": p_django_durations,
     "django.test.testcases": p_django_testcase,
     "django.test.client": p_django_client,
     "django.core.mail.message": p_django_mail,
