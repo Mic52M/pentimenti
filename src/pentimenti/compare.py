@@ -13,6 +13,10 @@ from .normalize import norm
 TOKEN = re.compile(r"\w+|\W")
 
 
+# Statements that leave nothing behind by themselves. What a rollback undoes is said of the write it undoes.
+_QUIET = ("SELECT", "SAVEPOINT", "RELEASE", "PRAGMA", "BEGIN", "START TRANSACTION", "COMMIT", "ROLLBACK")
+
+
 @dataclass
 class Edit:
     kind: str       # sql, response, http, email, mock, file, process
@@ -24,12 +28,13 @@ class Edit:
     labels: set = field(default_factory=set)
     shown_in: str = ""      # the scenario the values come from
     varies: bool = False    # other scenarios in the group had other values
+    undone: bool = False    # a write that is rolled back on every version that runs it
 
     @property
     def is_read(self):
         if self.labels:     # a column change that shows in several statements
-            return all(l.startswith(("SELECT", "SAVEPOINT", "RELEASE", "PRAGMA")) for l in self.labels)
-        return self.kind == "sql" and (self.title.startswith(("SELECT", "SAVEPOINT", "RELEASE", "PRAGMA")))
+            return all(l.startswith(_QUIET) for l in self.labels)
+        return self.kind == "sql" and (self.title.startswith(_QUIET) or self.undone)
 
     def as_dict(self):
         return dict(kind=self.kind, title=self.title, before=self.before, after=self.after,
@@ -51,6 +56,16 @@ class Edits:
             e.varies = True
         e.scenarios.add(scenario)
         e.count += 1
+
+    def merge_undone(self, other):
+        """Differences between writes that were rolled back: said apart, and not counted as an effect."""
+        for key, e in other.by_key.items():
+            e.title, e.undone = f"{e.title} (rolled back)", True
+            mine = self.by_key.setdefault(("undone",) + key, e)
+            if mine is not e:
+                mine.varies |= e.varies or (e.before, e.after) != (mine.before, mine.after)
+                mine.scenarios |= e.scenarios
+                mine.count += e.count
 
     def list(self):
         return sorted(self.by_key.values(), key=lambda e: (-len(e.scenarios), e.kind, e.title))
@@ -204,12 +219,13 @@ CLOCKY = re.compile(r"^(<time>|<timestamp>|-?\d+(\.\d+)?)$")
 
 class Sql:
     """One executed statement, normalised."""
-    __slots__ = ("text", "params", "wild")
+    __slots__ = ("text", "params", "wild", "undone")
 
     def __init__(self, f):
         self.text = sql_text(f["text"])
         self.params = [norm(str(p)) for p in f["params"]]
         self.wild = set()
+        self.undone = bool(f.get("undone"))
 
     def matches(self, o):
         return self.text == o.text and len(self.params) == len(o.params) and all(
@@ -229,7 +245,7 @@ def _each_row(s):
     out = []
     for i in range(n):
         one = Sql.__new__(Sql)
-        one.text, one.params, one.wild = s.text, rest[i * width:(i + 1) * width], set()
+        one.text, one.params, one.wild, one.undone = s.text, rest[i * width:(i + 1) * width], set(), s.undone
         out.append(one)
     return out
 
@@ -279,6 +295,45 @@ class Scenario:
                       and not (k == "file" and (i in files or files.add(i)))]
         self.size = len(raw["effects"])
         self.expect = raw.get("expect")
+
+
+def compare_writes(name, a, b, n, volatile, edits):
+    """Compare what was kept with what was kept, and what was rolled back with what was rolled back."""
+    kept = [[s for s in run if not s.undone] for run in (a, b, n)]
+    undone = [[s for s in run if s.undone] for run in (a, b, n)]
+    if any(undone):
+        ka, kb, kn, ua, ub, un = (Counter(sql_label(s.text) for s in run) for run in kept + undone)
+        for label in sorted(set(ua) | set(un)):
+            if ka[label] != kb[label] or ua[label] != ub[label]:
+                continue            # varies by itself
+            lost = min(ka[label] - kn[label], un[label] - ua[label])
+            saved = min(kn[label] - ka[label], ua[label] - un[label])
+            for k, what, source in ((lost, "is now rolled back", 0), (saved, "is no longer rolled back", 2)):
+                if k <= 0:
+                    continue
+                other = kept[2 - source]
+                same = lambda s: any(s.matches(o) for o in other)
+                pool = [s for s in kept[source] if sql_label(s.text) == label]
+                moved = sorted(pool, key=same)[:k]
+                was = f"kept: {_rows(moved)}"
+                pair = (was, "rolled back") if source == 0 else ("rolled back", was)
+                edits.add(name, ("rolled", what, label), "sql", f"{label} {what}", *pair)
+                edits.by_key[("sql", "rolled", what, label)].count += k - 1
+                old, new = (kept, undone) if source == 0 else (undone, kept)
+                for run in (old[0], old[1], new[2]):
+                    _take(run, label, k, moved)
+    compare_sql(name, *kept, volatile, edits)
+    if any(undone):
+        inner = Edits()
+        compare_sql(name, *undone, volatile, inner)
+        edits.merge_undone(inner)
+
+
+def _take(run, label, k, like):
+    """Remove from a run the k statements with this label that are most like the ones given."""
+    mine = sorted((s for s in run if sql_label(s.text) == label), key=lambda s: not any(s.matches(o) for o in like))[:k]
+    drop = {id(s) for s in mine}
+    run[:] = [s for s in run if id(s) not in drop]
 
 
 def compare_sql(name, a, b, n, volatile, edits):
@@ -407,7 +462,7 @@ def describe(s):
     n, first = _many(s)
     if n != 1 or first is not s.params:
         one = Sql.__new__(Sql)
-        one.text, one.params, one.wild = s.text, first, set()
+        one.text, one.params, one.wild, one.undone = s.text, first, set(), s.undone
         d = describe(one)
         return d if n == 1 else f"{n} rows, e.g. {d}"
     if s.text.startswith("UPDATE") and _update(s):
@@ -590,7 +645,7 @@ def compare_others(name, a, b, n, edits):
     pairs, gone, came = pair_others(a, n)
     for x, y in pairs:
         if x.kind == "response" and y.tree.get("credentials") == "none" and _ok(y.tree.get("status")) \
-                and not _ok(x.tree.get("status")) and not str(x.tree.get("status")).startswith("3"):
+                and str(x.tree.get("status")).startswith("4"):      # an error or a redirect refuses nobody
             edits.opened.setdefault(x.loose, (str(x.tree.get("status")), str(y.tree.get("status"))))
     servers = {}
     for x, y in pairs:
@@ -899,7 +954,7 @@ def compare(base, again, head):
         b = B.get(name)
         if b is None:
             continue
-        compare_sql(name, a.sql, b.sql, n.sql, volatile, edits)
+        compare_writes(name, a.sql, b.sql, n.sql, volatile, edits)
         compare_others(name, a.other, b.other, n.other, edits)
     touched = {s for e in edits.by_key.values() for s in e.scenarios}
     # Scenarios that ran on head only, or that now pass, went further than on base: they can leave data

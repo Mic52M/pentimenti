@@ -218,3 +218,152 @@ def test_a_call_made_with_the_standard_library_is_recorded_once(monkeypatch):
         server.shutdown()
     assert got == [("http", "POST 127.0.0.1/hook", 201, b'{"a":1}'), ("http", "POST 127.0.0.1/hook", 201, b'{"b":2}'),
                    ("http", "GET 127.0.0.1/down", "raised ConnectionRefusedError", None)], got
+
+
+def _run(tmp_path, body, setup=""):
+    """The effects of a pytest file, as (text, undone), recorded in a process of its own."""
+    import json
+    import subprocess
+    (tmp_path / "test_x.py").write_text(setup + body)
+    inject = os.path.dirname(rec.__file__)
+    env = {**os.environ, "PYTHONPATH": inject, "PENTIMENTI_OUT": str(tmp_path / "out")}
+    (tmp_path / "out").mkdir()
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pentimenti_pytest", "-p", "no:cacheprovider", "test_x.py"],
+                       cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = {}
+    for f in (tmp_path / "out").glob("*.jsonl"):
+        for line in f.read_text().splitlines():
+            d = json.loads(line)
+            out[d["scenario"].split("::")[-1]] = [
+                bool(e[2].get("undone")) for e in d["effects"] if e[0] == "sql" and e[2]["text"].startswith("INSERT")]
+    return out
+
+
+def test_sqlalchemy_writes_undone_by_a_rollback_are_marked(tmp_path):
+    out = _run(tmp_path, '''
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
+engine = create_engine("sqlite:///x.db")
+with engine.begin() as c:
+    c.execute(text("CREATE TABLE t (a INTEGER)"))
+add = lambda s, n: s.execute(text("INSERT INTO t VALUES (:n)"), {"n": n})
+
+def test_commit():
+    with Session(engine) as s:
+        add(s, 1); s.commit(); s.rollback()
+
+def test_rollback():
+    with Session(engine) as s:
+        add(s, 1); s.commit(); add(s, 2); s.rollback(); add(s, 3); s.commit()
+
+def test_never_committed():
+    with Session(engine) as s:
+        add(s, 1)
+
+def test_savepoint():
+    with Session(engine) as s:
+        add(s, 1)
+        n = s.begin_nested(); add(s, 2); n.rollback()
+        n = s.begin_nested(); add(s, 3); n.commit()
+        s.commit()
+
+def test_autocommit():
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as c:
+        add(c, 1); c.rollback()
+
+@pytest.fixture
+def undone_after():
+    with engine.connect() as c:
+        tx = c.begin()
+        yield c
+        tx.rollback()
+
+def test_a_fixture_that_rolls_back(undone_after):
+    add(undone_after, 1)
+''')
+    assert out == {"test_commit": [False], "test_rollback": [False, True, False], "test_never_committed": [True],
+                   "test_savepoint": [False, True, False], "test_autocommit": [False],
+                   "test_a_fixture_that_rolls_back": [False]}
+
+
+def test_django_writes_undone_by_a_rollback_are_marked(tmp_path):
+    import pytest
+    pytest.importorskip("django")
+    out = _run(tmp_path, '''
+class Scenarios:
+    def test_commit(self):
+        with transaction.atomic():
+            add(1)
+
+    def test_rollback(self):
+        add(1)
+        try:
+            with transaction.atomic():
+                add(2)
+                raise KeyError
+        except KeyError:
+            pass
+        add(3)
+
+    def test_inner(self):
+        with transaction.atomic():
+            add(1)
+            try:
+                with transaction.atomic():
+                    add(2)
+                    raise KeyError
+            except KeyError:
+                pass
+
+class TestInside(Scenarios, TestCase): pass
+class TestReal(Scenarios, TransactionTestCase):
+    test_real_commit, test_real_rollback, test_real_inner = Scenarios.test_commit, Scenarios.test_rollback, Scenarios.test_inner
+''', '''
+import django
+from django.conf import settings
+settings.configure(DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": "x.db"}})
+django.setup()
+from django.db import connection, transaction
+from django.test import TestCase, TransactionTestCase
+with connection.cursor() as c:
+    c.execute("CREATE TABLE t (a INTEGER)")
+def add(n):
+    with connection.cursor() as c:
+        c.execute("INSERT INTO t VALUES (%s)", [n])
+''')
+    want = {"commit": [False], "rollback": [False, True, False], "inner": [False, True]}
+    assert out == {f"test_{r}{k}": v for r in ("", "real_") for k, v in want.items()}
+
+
+def test_sqlite3_writes_undone_by_a_rollback_are_marked(tmp_path):
+    out = _run(tmp_path, '''
+import sqlite3
+def db(**k):
+    c = sqlite3.connect(":memory:", **k)
+    c.execute("CREATE TABLE t (a INTEGER)")
+    return c
+INS = "INSERT INTO t VALUES (1)"
+
+def test_methods():
+    c = db(); c.execute(INS); c.commit(); c.execute(INS); c.rollback(); c.rollback()
+
+def test_with():
+    c = db()
+    with c:
+        c.execute(INS)
+    try:
+        with c:
+            c.execute(INS)
+            raise KeyError
+    except KeyError:
+        pass
+
+def test_statements():
+    c = db(isolation_level=None)
+    c.execute(INS); c.execute("BEGIN"); c.execute(INS)
+    c.execute("SAVEPOINT a"); c.execute(INS); c.execute("ROLLBACK TO a"); c.execute("COMMIT")
+    c.execute(INS); c.rollback()
+''')
+    assert out == {"test_methods": [False, True], "test_with": [False, True], "test_statements": [False, False, True, False]}

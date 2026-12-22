@@ -94,6 +94,14 @@ def pytest_runtest_protocol(item, nextitem):
         rec.end(err is None, err or "")
 
 
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item):
+    # A fixture that rolls the whole test back says nothing about what the app keeps.
+    rec._teardown(True)
+    yield
+    rec._teardown(False)
+
+
 def pytest_collectreport(report):
     """A file that does not import is recorded as a failed scenario named after the file."""
     if report.failed and report.nodeid and rec._current is None and rec.begin(report.nodeid):

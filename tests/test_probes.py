@@ -26,6 +26,12 @@ CASES = {
               "POST 127.0.0.1/pay: total"),
     "httpx_async": ("import asyncio, httpx, server\nasync def a():\n    async with httpx.AsyncClient() as c:\n        await c.post(server.url() + '/pay', json={'total': V})\ndef go():\n    asyncio.run(a())",
                     "V", "10", "20", "POST 127.0.0.1/pay: total"),
+    "aiohttp": ("import asyncio, aiohttp, server\nasync def a():\n    async with aiohttp.ClientSession() as c:\n        async with c.post(server.url() + '/pay', json={'total': V}) as r:\n            await r.read()\ndef go():\n    asyncio.run(a())",
+                "V", "10", "20", "POST 127.0.0.1/pay: total"),
+    "pycurl": ("import io, json, pycurl, server\ndef go():\n    c = pycurl.Curl()\n    c.setopt(pycurl.URL, server.url() + '/pay')\n    c.setopt(pycurl.POSTFIELDS, json.dumps({'total': V}))\n    c.setopt(pycurl.WRITEDATA, io.BytesIO())\n    c.perform()\n    assert c.getinfo(pycurl.RESPONSE_CODE) == 200",
+               "V", "10", "20", "POST 127.0.0.1/pay: total"),
+    "pycurl_header": ("import io, pycurl, server\ndef go():\n    c = pycurl.Curl()\n    c.setopt(c.URL, server.url().encode() + b'/pay')\n    c.setopt(c.HTTPHEADER, [b'X-Foo:' + V])\n    c.setopt(c.UPLOAD, 1)\n    c.setopt(c.INFILESIZE, 2)\n    c.setopt(c.READDATA, io.BytesIO(b'hi'))\n    c.setopt(c.WRITEDATA, io.BytesIO())\n    c.perform()",
+                      "V", "b'a'", "b'b'", "PUT 127.0.0.1/pay: headers.x-foo"),
     "file": ("def go():\n    open('V.txt', 'w').write('x')", "V", "one", "two", "write two.txt now also happens"),
     "process": ("import subprocess, sys\ndef go():\n    subprocess.run(['echo', 'V'], capture_output=True)", "V", "one", "two", "echo: argv[]"),
     "smtplib": ("import smtplib\nfrom unittest import mock\ndef go():\n    s = smtplib.SMTP()\n    with mock.patch.object(s, 'ehlo_or_helo_if_needed'), mock.patch.object(s, 'mail', return_value=(250, b'')), mock.patch.object(s, 'rcpt', return_value=(250, b'')), mock.patch.object(s, 'data', return_value=(250, b'')):\n        s.sendmail('a@x.y', ['V@x.y'], 'hi')",
@@ -59,7 +65,7 @@ CASES = {
     "flask_server_error": ("from flask import Flask\napp = Flask(__name__)\napp.testing = True\n@app.get('/x')\ndef x():\n    assert V\n    return {}\ndef go():\n    try:\n        app.test_client().get('/x')\n    except AssertionError:\n        pass",
                            "V", "False", "True", "GET /x: status"),
 }
-NEEDS = {"django_server_error": "django", "fastapi_server_error": "fastapi", "flask_server_error": "flask", "fastapi_websocket": "fastapi", "fastapi_websocket_refused": "fastapi", "django_cookie": "django", "fastapi_cookie": "fastapi", "fastapi_header": "fastapi", "flask_redirect": "flask", "requests": "requests", "httpx": "httpx", "httpx_async": "httpx", "flask": "flask", "fastapi": "fastapi"}
+NEEDS = {"aiohttp": "aiohttp", "pycurl": "pycurl", "pycurl_header": "pycurl", "django_server_error": "django", "fastapi_server_error": "fastapi", "flask_server_error": "flask", "fastapi_websocket": "fastapi", "fastapi_websocket_refused": "fastapi", "django_cookie": "django", "fastapi_cookie": "fastapi", "fastapi_header": "fastapi", "flask_redirect": "flask", "requests": "requests", "httpx": "httpx", "httpx_async": "httpx", "flask": "flask", "fastapi": "fastapi"}
 
 
 @pytest.mark.parametrize("name", CASES)

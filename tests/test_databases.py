@@ -132,3 +132,59 @@ def test_the_report_says_whether_postgresql_runs_autovacuum(tmp_path):
     assert "autovacuum" not in render(r)
     r["autovacuum"] = True
     assert "Start the server with -c autovacuum=off" in render(r)
+
+
+UNDONE = {
+    "psycopg": """import psycopg
+def go():
+    with psycopg.connect(URL) as c:
+        c.execute('create temp table t (x int)')
+        c.execute('insert into t values (1)'); c.commit()
+        c.execute('insert into t values (2)'); c.rollback()
+    with psycopg.connect(URL, autocommit=True) as c:
+        c.execute('create temp table t (x int)')
+        c.execute('insert into t values (3)'); c.rollback()
+""",
+    "psycopg_async": """import asyncio, psycopg
+async def a():
+    async with await psycopg.AsyncConnection.connect(URL) as c:
+        await c.execute('create temp table t (x int)')
+        await c.execute('insert into t values (1)'); await c.commit()
+        await c.execute('insert into t values (2)'); await c.rollback()
+    async with await psycopg.AsyncConnection.connect(URL, autocommit=True) as c:
+        await c.execute('create temp table t (x int)')
+        await c.execute('insert into t values (3)'); await c.rollback()
+def go():
+    asyncio.run(a())
+""",
+    "asyncpg": """import asyncio, asyncpg
+async def a():
+    c = await asyncpg.connect(URL)
+    await c.execute('create temp table t (x int)')
+    await c.execute('insert into t values (1)')
+    tx = c.transaction(); await tx.start()
+    await c.execute('insert into t values (2)'); await tx.rollback()
+    async with c.transaction():
+        await c.execute('insert into t values (3)')
+    await c.close()
+def go():
+    asyncio.run(a())
+""",
+    "sqlalchemy": """import sqlalchemy as sa
+def go():
+    e = sa.create_engine(URL.replace('postgresql:', 'postgresql+psycopg:'))
+    with e.connect() as c:
+        c.exec_driver_sql('create temp table t (x int)')
+        c.exec_driver_sql('insert into t values (1)'); c.commit()
+        c.exec_driver_sql('insert into t values (2)'); c.rollback()
+    with e.connect().execution_options(isolation_level='AUTOCOMMIT') as c:
+        c.exec_driver_sql('insert into t values (3)'); c.rollback()
+"""}
+
+
+@needs_pg
+@pytest.mark.parametrize("driver", UNDONE)
+def test_postgresql_writes_undone_by_a_rollback_are_marked(tmp_path, driver):
+    effects = record(tmp_path, UNDONE[driver].replace("URL", repr(pg_url())))
+    got = [bool(e[2].get("undone")) for e in effects if e[0] == "sql" and e[2]["text"].startswith("insert")]
+    assert got == [False, True, False]

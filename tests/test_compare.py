@@ -420,6 +420,9 @@ def test_a_route_that_now_answers_without_credentials_is_listed():
     assert out["opened"] == ["GET /api/explore/groups/*/labels"], out["opened"]
     assert compare(r(404, "sent"), r(404, "sent"), r(200, "sent"))["opened"] == []
     assert compare(r(200), r(200), r(200))["opened"] == []
+    # An error refused nobody: that it now answers opens nothing.
+    assert compare(r(500), r(500), r(200))["opened"] == []
+    assert compare(r("raised KeyError"), r("raised KeyError"), r(200))["opened"] == []
 
 
 def test_an_enum_value_is_shown_by_its_name():
@@ -705,3 +708,43 @@ def test_a_path_in_a_temporary_folder_keeps_its_name():
     assert norm("/tmp/pytest-of-ci/pytest-12/test_x0/out.csv") == "/tmp/<tmp>/pytest-<n>/test_x0/out.csv"
     assert norm("/tmp/tmpab3_9xk2/a b") == "/tmp/<tmp>/a b"
     assert norm("open('/tmp/report.txt')") == "open('/tmp/<tmp>')"
+
+
+def undone(text, *params):
+    k, i, f = sql(text, *params)
+    return k, i, {**f, "undone": True}
+
+
+INS = "INSERT INTO feeding (child) VALUES (?)"
+
+
+def test_a_write_that_a_rollback_undoes_is_told_from_one_that_stays():
+    kept, lost = rec(sql(INS, 1)), rec(undone(INS, 1))
+    e, = compare(lost, lost, kept)["edits"]
+    assert (e.title, e.before, e.after, e.is_read) == (
+        "INSERT feeding is no longer rolled back", "rolled back", "kept: child=1", False)
+    e, = compare(kept, kept, lost)["edits"]
+    assert (e.title, e.before, e.after, e.is_read) == ("INSERT feeding is now rolled back", "kept: child=1", "rolled back", False)
+    assert titles(lost, lost, lost) == []
+
+
+def test_only_the_rows_that_moved_are_said_to_be_rolled_back():
+    base = rec(sql(INS, 1), sql(INS, 2), sql(INS, 3))
+    e, = compare(base, base, rec(sql(INS, 1), undone(INS, 2), sql(INS, 3)))["edits"]
+    assert (e.title, e.before) == ("INSERT feeding is now rolled back", "kept: child=2")
+
+
+def test_a_write_rolled_back_on_both_versions_is_no_effect():
+    out = compare(rec(undone(INS, 1)), rec(undone(INS, 1)), rec(undone(INS, 2)))["edits"]
+    assert [(e.title, e.is_read) for e in out] == [("INSERT feeding: child has a new value (rolled back)", True)]
+
+
+def test_a_rollback_that_varies_by_itself_is_ignored():
+    kept, lost = rec(sql(INS, 1)), rec(undone(INS, 1))
+    assert not [t for t in titles(kept, lost, lost) if "now rolled back" in t]
+
+
+def test_transaction_statements_are_not_writes():
+    a = rec(sql(INS, 1))
+    out = compare(a, a, rec(sql("BEGIN"), sql(INS, 1), sql('ROLLBACK TO SAVEPOINT "s1_x1"')))["edits"]
+    assert out and all(e.is_read for e in out), [e.title for e in out]

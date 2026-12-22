@@ -189,8 +189,8 @@ The same method, tried on five commits of a real project, is in [`examples/meali
 |---|---|
 | Responses of your app | Django test client, Starlette/FastAPI `TestClient`, httpx ASGI transport, Werkzeug/Flask client: status, body, redirect target, cookies, the headers that change what a client does (auth, CORS, security, cache), and whether the request carried credentials |
 | WebSocket | Starlette/FastAPI `TestClient`: handshake accepted or refused, messages sent back, close code |
-| Database | Django ORM, SQLAlchemy |
-| Outgoing HTTP | httpx, requests, urllib.request and http.client: address, query, body, a fingerprint of each request header, status |
+| Database | Django ORM, SQLAlchemy: statements and their values, and whether a rollback undid a write |
+| Outgoing HTTP | httpx, requests, aiohttp, pycurl (`Curl.perform`), urllib.request and http.client: address, query, body, a fingerprint of each request header, status |
 | Email | Django (the HTML part too, and attachments by name, type and size), smtplib |
 | Mocked calls | `unittest.mock` |
 | Files and processes | Python audit events: files written, moved and deleted; programs run by `subprocess` or `os.system`, with their arguments and the environment variables the code sets (values of names with `token`, `secret`, `key`, `password` and the like as fingerprints) |
@@ -244,6 +244,7 @@ On Mealie commit 73de46a, which stops creating a placeholder ingredient and step
 - Tested on SQLite and PostgreSQL (psycopg, psycopg2, asyncpg), serial and parallel. MySQL is untested.
 - Tests that call real servers on the internet can get different answers from run to run. When the code sent the same request (address, query, body, and a fingerprint of each header) and only the answer differs, those calls are listed under "Outside servers" and not counted. A change in the answer's body alone is not recognised that way: mock those calls when you can.
 - Database drivers used without an ORM are recorded: sqlite3, psycopg, psycopg2 and asyncpg. With psycopg2, cursors of another class (`DictCursor`, …) are not.
+- A write that a rollback undoes is told from one that stays with Django, SQLAlchemy, sqlite3, asyncpg, and psycopg's `commit()` and `rollback()`. With psycopg2 used directly, and psycopg's `transaction()`, every write counts as kept.
 - On PostgreSQL, rows that a query without `ORDER BY` returns can still come in another order when the program writes from several threads.
 - HTML responses are shown as the text a person reads, without head, scripts and navigation. Binary responses are compared by size, except zip files, which are compared by the names and text of their files.
 - Only a fixed list of response headers is recorded. Cookie values of 16 characters or more are masked (they are session tokens), so only their name and attributes are compared.

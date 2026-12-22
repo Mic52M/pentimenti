@@ -3,7 +3,7 @@
 Standard library only, apart from the optional `time_machine`. It must never break the
 program it observes, so every probe swallows its own errors.
 """
-import atexit, gc, importlib, json, os, random, sys, threading, time, uuid, zlib
+import atexit, gc, importlib, json, os, random, re, sys, threading, time, uuid, zlib
 
 OUT = os.environ["PENTIMENTI_OUT"]
 SEED = os.environ.get("PENTIMENTI_SEED", "1")
@@ -52,12 +52,13 @@ _busy = threading.local()
 
 
 def emit(kind, ident, **fields):
-    """Append one effect to the running scenario."""
+    """Append one effect to the running scenario, and return its fields as recorded."""
     if _current is None or getattr(_busy, "on", False):
         return
     _busy.on = True
     try:
         _current["effects"].append([kind, str(ident), {k: _plain(v) for k, v in fields.items()}])
+        return _current["effects"][-1][2]
     except Exception:
         pass
     finally:
@@ -172,6 +173,8 @@ def begin(name, expect=None):
     _set_clock(_place(name))
     _map_restart()
     _seed(name)
+    _writes.clear()
+    _teardown(False)
     _current = {"scenario": name, "effects": [], "ok": True, "error": ""}
     if expect:
         _current["expect"] = expect
@@ -496,7 +499,65 @@ def _sql(sql, params, many=False):
             p = flat(params)
     except Exception:
         p = [repr(params)]
-    emit("sql", "", text=str(sql), params=p)
+    return emit("sql", "", text=str(sql), params=p)
+
+
+# ------------------------------------------------------------ writes that are rolled back
+# For each connection, the writes of its open transaction and the savepoints between them. A rollback marks
+# the writes it undoes: the statement ran, but nothing of it is left.
+_writes = {}
+_no_write = re.compile(r"\s*(SELECT|SAVEPOINT|RELEASE|ROLLBACK|BEGIN|START|COMMIT|END|PRAGMA|SET|SHOW|EXPLAIN)\b", re.I)
+_tearing = False
+
+
+def _teardown(on):
+    """A test framework that undoes the whole test afterwards says nothing about the app."""
+    global _tearing
+    _tearing = on
+
+
+def _wrote(conn, effect, sql):
+    if effect is not None and not _no_write.match(str(sql)):
+        _writes.setdefault(id(conn), []).append(effect)
+
+
+def _savepoint(conn, name):
+    _writes.setdefault(id(conn), []).append(str(name))
+
+
+def _committed(conn):
+    _writes.pop(id(conn), None)
+
+
+def _rolled_back(conn, savepoint=None):
+    log = _writes.get(id(conn))
+    if not log or _tearing:
+        return
+    at = 0
+    if savepoint is not None:
+        if str(savepoint) not in log:       # set before the scenario: what it undoes is not known
+            return
+        at = len(log) - log[::-1].index(str(savepoint))
+    for effect in log[at:]:
+        if isinstance(effect, dict):
+            effect["undone"] = True
+    del log[at:]
+
+
+_TX = re.compile(r"\s*(?:(BEGIN|START TRANSACTION|COMMIT|END)\b|SAVEPOINT\s+(\S+)|ROLLBACK(?:\s+(?:TRANSACTION|WORK))?(?:\s+TO(?:\s+SAVEPOINT)?\s+(\S+))?)", re.I)
+
+
+def _track(conn, effect, sql):
+    """Follow a transaction from the statements a driver is given."""
+    m = _TX.match(str(sql))
+    if not m:
+        _wrote(conn, effect, sql)
+    elif m[1]:
+        _committed(conn)
+    elif m[2]:
+        _savepoint(conn, m[2].rstrip(";"))
+    else:
+        _rolled_back(conn, m[3] and m[3].rstrip(";"))
 
 
 # Set while an ORM that is already recorded runs a statement, so that its driver does not record it again.
@@ -520,7 +581,9 @@ def p_django_db(m):
         def wrapper(self, sql, *a, _orig=orig, _many=many, **k):
             try:
                 _django_pg(self)
-                _sql(sql, a[0] if a else k.get("params", k.get("param_list")), _many)
+                effect = _sql(sql, a[0] if a else k.get("params", k.get("param_list")), _many)
+                if self.db.in_atomic_block or not self.db.autocommit:
+                    _wrote(self.db, effect, sql)
             except Exception:
                 pass
             was, _orm.on = getattr(_orm, "on", False), True
@@ -533,6 +596,28 @@ def p_django_db(m):
         setattr(m.CursorWrapper, name, wrapper)
 
 
+def p_django_transactions(m):
+    W = m.BaseDatabaseWrapper
+    _wrap(W, "_savepoint", after=lambda r, self, sid: _savepoint(self, sid))
+    _wrap(W, "_savepoint_rollback", after=lambda r, self, sid: _rolled_back(self, sid))
+    _wrap(W, "_commit", after=lambda r, self: _committed(self))
+    _wrap(W, "_rollback", after=lambda r, self: _rolled_back(self))
+
+
+def p_django_testcase(m):
+    orig = m.TestCase.__dict__["_rollback_atomics"].__func__
+
+    def _rollback_atomics(cls, atomics):
+        was = _tearing
+        _teardown(True)
+        try:
+            return orig(cls, atomics)
+        finally:
+            _teardown(was)
+
+    m.TestCase._rollback_atomics = classmethod(_rollback_atomics)
+
+
 def p_sqlalchemy(m):
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
@@ -540,7 +625,7 @@ def p_sqlalchemy(m):
     def before(conn, cur, sql, params, ctx, many):
         if conn.dialect.name == "postgresql":
             _pin_sequences(conn.connection.dbapi_connection, str(conn.engine.url.database))
-        _sql(sql, params, many)
+        _track(conn.connection.dbapi_connection, _sql(sql, params, many), sql)     # savepoints are statements too
         _orm.on = True
 
     def after(*a, **k):
@@ -549,6 +634,19 @@ def p_sqlalchemy(m):
     event.listen(Engine, "before_cursor_execute", before)
     event.listen(Engine, "after_cursor_execute", after)
     event.listen(Engine, "handle_error", after)
+
+    def on(name, f):
+        def listener(conn):
+            try:
+                auto = getattr(conn, "_is_autocommit_isolation", None)      # there a rollback undoes nothing
+                if not (auto and auto()):
+                    f(conn.connection.dbapi_connection)
+            except Exception:
+                pass
+        event.listen(Engine, name, listener)
+
+    on("commit", _committed)
+    on("rollback", _rolled_back)
 
 
 def _raw_sync(owner, name, many, pin=None):
@@ -560,8 +658,9 @@ def _raw_sync(owner, name, many, pin=None):
             try:
                 if pin:
                     pin(self)
-                _sql(sql if isinstance(sql, str) else getattr(sql, "as_string", lambda c: repr(sql))(self),
-                     a[0] if a else k.get("params", k.get("params_seq", k.get("vars", k.get("vars_list")))), many)
+                text = sql if isinstance(sql, str) else getattr(sql, "as_string", lambda c: repr(sql))(self)
+                _track(self.connection, _sql(
+                    text, a[0] if a else k.get("params", k.get("params_seq", k.get("vars", k.get("vars_list")))), many), text)
             except Exception:
                 pass
         return orig(self, sql, *a, **k)
@@ -590,13 +689,37 @@ def p_psycopg(m):
                     try:
                         conn = self.connection
                         await _pin_sequences_async(lambda s: conn.execute(s), conn.info.dbname)
-                        _sql(sql if isinstance(sql, str) else sql.as_string(conn), a[0] if a else k.get("params", k.get("params_seq")), _many)
+                        text = sql if isinstance(sql, str) else sql.as_string(conn)
+                        _track(conn, _sql(text, a[0] if a else k.get("params", k.get("params_seq")), _many), text)
                     except Exception:
                         pass
                 return await _orig(self, sql, *a, **k)
 
             wrapper.__name__, wrapper.__wrapped__ = name, orig
             setattr(cls, name, wrapper)
+    # In autocommit there is nothing to undo: the status says whether a transaction is open.
+    idle = m.pq.TransactionStatus.IDLE
+
+    def open_only(self):
+        self.__dict__["_pentimenti_open"] = self.info.transaction_status != idle
+
+    def undone(r, self):
+        if self.__dict__.pop("_pentimenti_open", False):
+            _rolled_back(self)
+
+    _wrap(m.Connection, "rollback", before=open_only, after=undone)
+    _wrap(m.Connection, "commit", after=lambda r, self: _committed(self))
+    rollback = m.AsyncConnection.rollback
+
+    async def wrapper(self):
+        was = self.info.transaction_status != idle
+        await rollback(self)
+        if was:
+            _rolled_back(self)
+
+    wrapper.__name__, wrapper.__wrapped__ = "rollback", rollback
+    m.AsyncConnection.rollback = wrapper
+    _wrap_async(m.AsyncConnection, "commit", lambda r, self: _committed(self))
 
 
 def p_psycopg2(m):
@@ -638,7 +761,7 @@ def p_asyncpg(m):
                     db = self._params.database if hasattr(self, "_params") else "asyncpg"
                     await _pin_sequences_async(lambda s: _execute(self, s), db)
                     params = a[0] if _many and a else list(a)
-                    _sql(sql, params, _many)
+                    _track(self, _sql(sql, params, _many), sql)
                 except Exception:
                     pass
             return await _orig(self, sql, *a, **k)
@@ -665,6 +788,23 @@ def p_sqlite3(m):
 
         def executemany(self, sql, parameters, /):
             return self.cursor().executemany(sql, parameters)
+
+        def commit(self):
+            super().commit()
+            _committed(self)
+
+        def rollback(self):
+            was = self.in_transaction
+            super().rollback()
+            if was:
+                _rolled_back(self)
+
+        def __exit__(self, kind, *a):       # in C it does not go through the methods above
+            was = self.in_transaction
+            out = super().__exit__(kind, *a)
+            if was and not self.in_transaction:
+                (_committed if kind is None else _rolled_back)(self)
+            return out
 
     orig = m.connect
 
@@ -854,6 +994,84 @@ def p_http_client(m):
     _wrap(m.HTTPConnection, "getresponse", after=after, failed=failed)
 
 
+def p_aiohttp(m):
+    from urllib.parse import urlencode, urlsplit
+    _items = lambda h: h.items() if hasattr(h, "items") else h
+
+    def call(self, method, url, k, status):
+        u = urlsplit(str(self._build_url(url)))
+        given = k.get("headers") or {}
+        headers = list(_items(self.headers)) + list(_items(given))
+        if k.get("auth"):
+            headers.append(("authorization", str(k["auth"])))
+        params = k.get("params")
+        query = "&".join(filter(None, [u.query, params if isinstance(params, str) else urlencode(params or {}, doseq=True)]))
+        body = k.get("json") if k.get("json") is not None else k.get("data")
+        emit("http", f"{method.upper()} {u.hostname}{u.path or '/'}", query=query, status=status, body=body,
+             headers=_sent(headers))
+
+    _wrap_async(m.ClientSession, "_request", lambda r, self, method, url, **k: call(self, method, url, k, r.status),
+                lambda exc, self, method, url, **k: call(self, method, url, k, _raised(exc)))
+
+
+def p_pycurl(m):
+    """pycurl.Curl is written in C: a subclass that remembers the options set takes its place."""
+    from urllib.parse import urlsplit
+    KEPT = ("URL", "HTTPHEADER", "CUSTOMREQUEST", "POSTFIELDS", "COPYPOSTFIELDS", "POST", "UPLOAD", "NOBODY", "READDATA", "USERPWD",
+            "XOAUTH2_BEARER", "USERAGENT", "COOKIE")
+    names = {getattr(m, n): n for n in KEPT if hasattr(m, n)}
+    text = lambda v: v.decode("latin-1") if isinstance(v, bytes) else str(v)
+
+    class Curl(m.Curl):
+        def setopt(self, option, value):
+            super().setopt(option, value)
+            if option in names:
+                self.__dict__.setdefault("_pentimenti_set", {})[names[option]] = value
+
+        def unsetopt(self, option):
+            super().unsetopt(option)
+            self.__dict__.get("_pentimenti_set", {}).pop(names.get(option), None)
+
+        def reset(self):
+            super().reset()
+            self.__dict__.pop("_pentimenti_set", None)
+
+        def perform(self, *a):
+            try:
+                call = self._pentimenti_read()
+            except Exception:
+                call = None
+            try:
+                out = super().perform(*a)
+            except Exception as exc:
+                if call:
+                    emit(*call[:2], status=_raised(exc), **call[2])
+                raise
+            if call:
+                emit(*call[:2], status=self.getinfo(m.RESPONSE_CODE), **call[2])
+            return out
+
+        def _pentimenti_read(self):
+            o = self.__dict__.get("_pentimenti_set", {})
+            u = urlsplit(text(o["URL"]))
+            fields = o.get("POSTFIELDS", o.get("COPYPOSTFIELDS"))
+            source = o.get("READDATA")
+            if fields is not None:
+                body = fields
+            elif o.get("UPLOAD") and hasattr(source, "getvalue"):
+                body = source.getvalue()[source.tell():]
+            else:
+                body = "<stream>" if o.get("UPLOAD") else None
+            method = text(o.get("CUSTOMREQUEST") or ("POST" if fields is not None or o.get("POST") else "PUT" if o.get("UPLOAD")
+                                                     else "HEAD" if o.get("NOBODY") else "GET"))
+            headers = [text(h).partition(":")[::2] for h in o.get("HTTPHEADER") or ()]
+            headers += [(name, text(o[k])) for k, name in (("USERPWD", "authorization"), ("XOAUTH2_BEARER", "authorization"),
+                                                          ("USERAGENT", "user-agent"), ("COOKIE", "cookie")) if o.get(k)]
+            return "http", f"{method} {u.hostname}{u.path or '/'}", {"query": u.query, "body": body, "headers": _sent(headers)}
+
+    m.Curl = Curl
+
+
 def _smtp_email(frm, to, msg):
     """What smtplib sends, read as an email: recipients, subject, text, HTML and attachments."""
     text = msg.decode("utf8", "replace") if isinstance(msg, bytes) else str(msg)
@@ -1012,6 +1230,8 @@ def p_unittest(m):
 
 PROBES = {
     "django.db.backends.utils": p_django_db,
+    "django.db.backends.base.base": p_django_transactions,
+    "django.test.testcases": p_django_testcase,
     "django.test.client": p_django_client,
     "django.core.mail.message": p_django_mail,
     "sqlalchemy": p_sqlalchemy,
@@ -1020,6 +1240,8 @@ PROBES = {
     "requests.sessions": p_requests,
     "smtplib": p_smtplib,
     "http.client": p_http_client,
+    "aiohttp.client": p_aiohttp,
+    "pycurl": p_pycurl,
     "werkzeug.test": p_werkzeug,
     "unittest.mock": p_mock,
     "starlette.testclient": p_starlette_ws,
