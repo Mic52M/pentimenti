@@ -215,3 +215,35 @@ def go():
     assert {e["title"] for e in data["edits"]} == {"INSERT app_nap: duration has a new value",
                                                   "UPDATE app_nap: duration has a new value"}, r.stdout
     assert "timedelta" in r.stdout, r.stdout
+
+
+# Each writes 250 rows from a generator, or from the list of them, and fails if one is missing.
+MANY = {
+    "sqlite3": "import sqlite3\ndef go():\n    c = sqlite3.connect(':memory:')\n    c.execute('create table t (x)')\n"
+               "    c.executemany('insert into t values (?)', ROWS)\n    assert c.execute('select count(*) from t').fetchone()[0] == 250\n",
+    "django": "import django\nfrom django.conf import settings\n"
+              "settings.configure(DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}})\ndjango.setup()\n"
+              "from django.db import connection\ndef go():\n    c = connection.cursor()\n    c.execute('create table t (x)')\n"
+              "    c.executemany('insert into t values (%s)', ROWS)\n    c.execute('select count(*) from t')\n    assert c.fetchone()[0] == 250\n",
+    "psycopg": "import psycopg\ndef go():\n    with psycopg.connect(URL) as c:\n        cur = c.cursor()\n        cur.execute('create temp table t (x int)')\n"
+               "        cur.executemany('insert into t values (%s)', ROWS)\n        assert cur.execute('select count(*) from t').fetchone()[0] == 250\n",
+    "psycopg async": "import asyncio, psycopg\nasync def a():\n    async with await psycopg.AsyncConnection.connect(URL) as c:\n        cur = c.cursor()\n"
+                     "        await cur.execute('create temp table t (x int)')\n        await cur.executemany('insert into t values (%s)', ROWS)\n"
+                     "        await cur.execute('select count(*) from t')\n        assert (await cur.fetchone())[0] == 250\ndef go():\n    asyncio.run(a())\n",
+    "psycopg2": "import psycopg2\ndef go():\n    c = psycopg2.connect(URL)\n    cur = c.cursor()\n    cur.execute('create temp table t (x int)')\n"
+                "    cur.executemany('insert into t values (%s)', ROWS)\n    cur.execute('select count(*) from t')\n    assert cur.fetchone()[0] == 250\n    c.close()\n",
+    "asyncpg": "import asyncio, asyncpg\nasync def a():\n    c = await asyncpg.connect(URL)\n    await c.execute('create temp table t (x int)')\n"
+               "    await c.executemany('insert into t values ($1)', ROWS)\n    assert await c.fetchval('select count(*) from t') == 250\n"
+               "    await c.close()\ndef go():\n    asyncio.run(a())\n"}
+
+
+@pytest.mark.parametrize("driver", [d if d in ("sqlite3", "django") else pytest.param(d, marks=needs_pg) for d in MANY])
+def test_rows_from_a_generator_are_still_written(tmp_path, driver):
+    """To record the rows, the probes read the generator to its end and left the app none: 40 tests of datasette failed
+    under pentimenti, and an app that did not check would have written nothing on either version."""
+    got = []
+    for name, rows in (("list", "[(i,) for i in range(250)]"), ("generator", "((i,) for i in range(250))")):
+        (tmp_path / name).mkdir()
+        effects = record(tmp_path / name, MANY[driver].replace("ROWS", rows).replace("URL", repr(PG and pg_url())))
+        got.append([e[2]["params"] for e in effects if e[0] == "sql" and e[2]["text"].startswith("insert")])
+    assert got[0] == got[1] and len(got[0]) == 1 and got[0][0][:2] == ["250 rows", "0" if "0" in got[0][0] else 0], [g[:1] for g in got]

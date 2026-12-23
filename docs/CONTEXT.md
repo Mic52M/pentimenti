@@ -3,7 +3,7 @@
 A summary of the research of December 15, 2026 that led to this project.
 
 ## Goal
-A useful, technically serious open-source project in the agent space, which gives visibility and could later become a company. No paper. Validation online only, without interviews or outreach.
+A useful, technically serious open-source tool for people who review code written by agents.
 
 ## Why this idea
 - Agents write code faster than a person can understand its effects. In a 2026 LeadDev survey, 45% name review as their main bottleneck.
@@ -26,7 +26,7 @@ An index or navigation layer for agents, contracts on the effects of actions, to
 - On large commits the report was still long: one case produced 128 entries (fixed on December 19, see the roadmap).
 
 ## Positioning (December 16, 2026)
-See `docs/MARKET.md`. In short: AI reviewers read the diff; since late 2026 some (CodeRabbit Verify, Greptile TREX) run the app, but in the cloud and through a browser, without a base/head comparison or backend effects. Nobody turns what a change claims into checks that run. In real use the most valuable findings were claims that turned out false, but they showed only as an absence. Hence `pentimenti.expect("change"|"same", where=...)`: the scenario states what must change, and the report says whether it did. No model judgement: only "changed or not, and where".
+AI reviewers read the diff; since late 2026 some (CodeRabbit Verify, Greptile TREX) run the app, but in the cloud and through a browser, without a base/head comparison or backend effects. Nobody turns what a change claims into checks that run. In real use the most valuable findings were claims that turned out false, but they showed only as an absence. Hence `pentimenti.expect("change"|"same", where=...)`: the scenario states what must change, and the report says whether it did. No model judgement: only "changed or not, and where".
 
 ## Technical lessons
 - iCloud creates copies of edited files (`cli 2.py`). One ended up in a commit through `git add -A`; `.gitignore` now excludes them. Check `git status` before every commit.

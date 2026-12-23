@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds a throwaway repository with the two versions and runs pentimenti on them.
-# Needs pentimenti, fastapi, httpx and sqlalchemy in the Python you run it with:
+# Needs pentimenti, pytest, fastapi, httpx and sqlalchemy in the Python you run it with:
 #   PYTHON=.venv/bin/python examples/agent-claims/run.sh
 set -e
 PYTHON=${PYTHON:-python3}

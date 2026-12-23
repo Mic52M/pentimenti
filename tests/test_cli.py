@@ -544,3 +544,148 @@ def test_a_condition_split_over_lines_is_watched_where_its_code_is():
                     data[name] = 1
         """)
     assert watched_statements(src, ast.parse(src), set(range(1, 8))) == {2, 4, 7}
+
+
+def test_a_value_signed_with_the_time_is_not_taken_for_a_fixed_one(tmp_path):
+    """Were both base runs started together, a hash of the time would look fixed, and change whenever head is a little
+    slower. Here the second one is a second faster than the first: a start one second later would not tell either."""
+    code = ("import hashlib, os, time\nfrom unittest import mock\nsend = mock.Mock(name='send')\n"
+            "faster = os.environ.get('PENTIMENTI_SEED') == '2'\n"
+            "def go():\n    send(hashlib.md5(str(int(time.time()) - faster + WAIT).encode()).hexdigest())\n")
+    g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "app.py").write_text(code.replace("WAIT", "0"))
+    (tmp_path / "test_app.py").write_text("import app\ndef test_go():\n    app.go()\n")
+    g("init", "-q"), g("add", "."), g("commit", "-qm", "1")
+    (tmp_path / "app.py").write_text(code.replace("WAIT", "3"))        # as if head were three seconds slower
+    r = subprocess.run([sys.executable, "-m", "pentimenti", "--json", "o.json"], cwd=tmp_path, capture_output=True, text=True)
+    assert json.load(open(tmp_path / "o.json"))["edits"] == [], r.stdout
+
+
+def test_base_runs_kept_by_another_version_of_the_tool_are_not_reused(tmp_path, monkeypatch):
+    from pentimenti import cli
+    before = cli.recorder_version()
+    other = tmp_path / "cli.py"
+    other.write_text(open(cli.__file__, encoding="utf8").read() + "# changed", encoding="utf8")
+    monkeypatch.setattr(cli, "__file__", str(other))
+    assert cli.recorder_version() != before
+
+
+@pytest.mark.parametrize("command", [["-m", "pytest", "-q"], ["-m", "unittest", "-q"]])
+def test_a_test_that_draws_more_random_numbers_does_not_change_the_ones_after_it(tmp_path, command):
+    """Baby Buddy makes its users with Faker in setUpClass: one more number drawn in a test gave every class after it
+    other names."""
+    g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path, check=True, capture_output=True)
+    app = "import random\nfrom unittest import mock\nsend = mock.Mock(name='send')\ndef draw():\n    for _ in range(TIMES):\n        random.random()\n"
+    (tmp_path / "app.py").write_text(app.replace("TIMES", "1"))
+    (tmp_path / "test_app.py").write_text(
+        "import random, unittest, app\n"
+        "class A(unittest.TestCase):\n    def test_a(self):\n        app.draw()\n"
+        "class B(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n        cls.name = random.choice(['Ann', 'Bob', 'Cy', 'Di'] * 9) + str(random.randrange(3))\n"
+        "    def test_b(self):\n        app.send(len(self.name) * random.random() and self.name[0])\n")
+    g("init", "-q"), g("add", "."), g("commit", "-qm", "1")
+    (tmp_path / "app.py").write_text(app.replace("TIMES", "7"))
+    r = subprocess.run([sys.executable, "-m", "pentimenti", "--all-tests", "--json", "o.json", "--", sys.executable, *command],
+                       cwd=tmp_path, capture_output=True, text=True)
+    runs = json.load(open(tmp_path / "o.json"))
+    assert runs["scenarios"] == 2 and runs["edits"] == [], r.stdout
+
+
+def test_when_no_test_runs_the_ignored_files_left_out_are_named(tmp_path):
+    """linkding keeps its database in data/, which git ignores: the copy lacked it and nothing said so."""
+    g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "conftest.py").write_text("open('data/settings').close()\n")
+    (tmp_path / "test_app.py").write_text("def test_a():\n    pass\n")
+    (tmp_path / ".gitignore").write_text("data/\n.venv/\n__pycache__/\n")
+    for d in ("data", ".venv"):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "settings").write_text("x")
+    g("init", "-q"), g("add", "."), g("commit", "-qm", "1")
+    run = lambda *a: subprocess.run([sys.executable, "-m", "pentimenti", "HEAD", "HEAD", *a], cwd=tmp_path, capture_output=True, text=True)
+    r = run()
+    assert r.returncode and "--copy data" in r.stdout + r.stderr and ".venv" not in (r.stdout + r.stderr).split("git ignores")[1]
+    assert "No change observed" in run("--copy", "data").stdout
+
+
+def test_scenarios_that_fail_on_both_versions_are_named(tmp_path):
+    """A probe broke 40 tests of datasette on both versions, and the report gave only their number."""
+    g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "test_app.py").write_text("def test_a():\n    pass\ndef test_b():\n    assert 0\n")
+    g("init", "-q"), g("add", "."), g("commit", "-qm", "1")
+    r = subprocess.run([sys.executable, "-m", "pentimenti", "HEAD", "HEAD"], cwd=tmp_path, capture_output=True, text=True)
+    assert "1 scenario(s) fail on both versions" in r.stdout and "test_app.py::test_b. If they pass without pentimenti" in r.stdout, r.stdout
+
+
+def test_the_errors_of_a_first_run_say_what_to_do(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path, check=True, capture_output=True)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    code, _, err = pentimenti()
+    assert code == 2 and "not in a git repository" in err
+    g("init", "-q")
+    code, _, err = pentimenti()
+    assert code == 2 and "no commits yet" in err
+    (tmp_path / "app.py").write_text("x = 1\n")
+    g("add", ".")
+    g("commit", "-qm", "one")
+    (tmp_path / "app.py").write_text("x = 2\n")
+    code, _, err = pentimenti()
+    assert code == 2 and "pytest found no tests" in err
+    (tmp_path / "test_new.py").write_text("def test_x(): pass\n")
+    code, _, err = pentimenti()
+    assert code == 2 and "pentimenti -s test_new.py" in err
+    code, _, err = pentimenti("--", sys.executable, "-c", "raise ModuleNotFoundError(\"No module named 'pytest'\")")
+    assert code == 2 and "pytest is not installed" in err
+
+
+def test_nothing_uncommitted_is_said_at_once(repo):
+    code, out, err = pentimenti()
+    assert code == 0 and "there are no uncommitted changes" in err
+    (repo / "app.py").write_text((repo / "app.py").read_text() + "\n# more\n")
+    assert "no uncommitted changes" not in pentimenti()[2]
+
+
+def test_what_is_recorded_is_for_this_user_only(repo, tmp_path_factory, monkeypatch):
+    """The temporary copy can hold a .env, and the recordings hold what the tests send and receive."""
+    cache = tmp_path_factory.mktemp("cache")
+    monkeypatch.setenv("PENTIMENTI_CACHE", str(cache))
+    (repo / "look.py").write_text("import os, stat\nd = os.path.dirname(os.environ['PENTIMENTI_OUT'])\n"
+                                  "open(os.environ['SEEN'], 'a').write(oct(stat.S_IMODE(os.stat(d).st_mode)) + ' ')\n")
+    seen = tmp_path_factory.mktemp("seen") / "modes"
+    monkeypatch.setenv("SEEN", str(seen))
+    (repo / "test_look.py").write_text("import look, app\ndef test_order():\n    app.order(1)\n")
+    code, _, err = pentimenti("--all-tests", "-s", "test_look.py", "--copy", "look.py")
+    assert code == 0, err
+    assert set(seen.read_text().split()) == {"0o700"}
+    kept = list(cache.glob("*.json.gz"))
+    assert kept and all(p.stat().st_mode & 0o777 == 0o600 for p in kept)
+
+
+def test_keep_recordings(repo, tmp_path_factory):
+    """What is saved compares as the runs did, whether base ran now or was kept, and only this user can read it."""
+    from pentimenti.compare import compare
+    d = tmp_path_factory.mktemp("kept")
+    (repo / "app.py").write_text((repo / "app.py").read_text().replace("total = price", "total = price * 2"))
+    for name in ("one", "two"):
+        code, out, err = pentimenti("--keep-recordings", str(d / name))
+        assert code in (0, 1), err
+        assert (d / name).stat().st_mode & 0o777 == 0o700
+        runs = [{r["scenario"]: r for r in map(json.loads, open(d / name / f"run{n}" / "all.jsonl"))} for n in range(3)]
+        assert runs[0] and runs[0].keys() == runs[2].keys()
+        again = compare(*runs)
+        assert again["scenarios"] == len(runs[0]) and again["edits"] and all(e.title in out for e in again["edits"])
+    code, _, err = pentimenti("--keep-recordings", str(d / "one"))
+    assert code == 2 and "already exists" in err
+
+
+def test_confirm_runs_head_again_only_when_something_changed(repo, tmp_path_factory):
+    code, out, err = pentimenti("--confirm")
+    assert code == 0 and "[confirm]" not in err
+    app, runs = repo / "app.py", tmp_path_factory.mktemp("runs") / "n"
+    app.write_text(app.read_text().replace("total = price", "total = price * 2"))
+    code, out, err = pentimenti("--confirm")
+    assert "[confirm]" in err and "1 change in behaviour" in out and "not counted" not in out
+    # Head does something else in the first of its runs only
+    app.write_text(f"import os\nFIRST = not os.path.exists({str(runs)!r})\nopen({str(runs)!r}, 'w').close()\n"
+                   + app.read_text().replace("price * 2", "price + FIRST"))
+    code, out, err = pentimenti("--confirm", "--fail-on-change")
+    assert code == 0 and "No change observed" in out and "1 change not counted" in out, out

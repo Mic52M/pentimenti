@@ -8,7 +8,7 @@
 `test_claims.py` turns each sentence into a scenario with a declared expectation. Run it:
 
 ```sh
-pip install pentimenti fastapi httpx sqlalchemy
+pip install pentimenti pytest fastapi httpx sqlalchemy
 PYTHON=python ./run.sh
 ```
 

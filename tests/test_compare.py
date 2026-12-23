@@ -1,3 +1,6 @@
+import json
+
+import pytest
 from pentimenti.compare import compare
 from pentimenti.normalize import norm
 
@@ -81,9 +84,13 @@ def test_rows_inserted_in_another_order_are_equal():
 
 
 def test_shifted_automatic_key_is_ignored_but_owner_is_not():
-    f = lambda i, o: rec(sql("DELETE FROM t WHERE t.id = ?", i), sql("UPDATE t SET owner_id = ? WHERE t.id = ?", o, i))
-    assert titles(f(1, 5), f(1, 5), f(2, 5)) == []
-    assert titles(f(1, 5), f(1, 5), f(2, 6)) == ["UPDATE t: owner_id has a new value"]
+    row = sql("INSERT INTO log (a) VALUES (?)", 1)
+    f = lambda i, o, *more: rec(*more, sql("DELETE FROM t WHERE t.id = ?", i), sql("UPDATE t SET owner_id = ? WHERE t.id = ?", o, i))
+    more = "INSERT log now also runs"       # a row more, so the keys that follow shift
+    assert titles(f(1, 5), f(1, 5), f(2, 5, row)) == [more]
+    assert sorted(titles(f(1, 5), f(1, 5), f(2, 6, row))) == [more, "UPDATE t: owner_id has a new value"]
+    # The same rows inserted: another key is another row
+    assert sorted(titles(f(1, 5), f(1, 5), f(2, 5))) == ["DELETE t: id has a new value", "UPDATE t: id has a new value"]
 
 
 def test_removed_email():
@@ -659,8 +666,7 @@ def test_random_base64_with_a_random_count_of_slashes_and_pluses_is_ignored():
     four = rec(resp("/x", {"sent": f"{{'encrypted_value': '{blobs[2]}', 'key_id': '9999'}}"}))
     assert titles(one, two, four) == ["GET /x: sent"]
     # A length that needs no padding, and no + by chance: one blob in five (CTFd)
-    five = rec(resp("/x", {"sent": "{'encrypted_value': 'EwORErpb9HLeXG/k3QzVbN1aTqLw0Ys7JcUoHfPdR2mXi8nA6KgEtyB4ZWvjS1lC', 'key_id': '1234'}"}))
-    assert titles(one, two, five) == []
+    assert norm("'EwORErpb9HLeXG/k3QzVbN1aTqLw0Ys7JcUoHfPdR2mXi8nA6KgEtyB4ZWvjS1lC'") == "'<token>'"
     # URL-safe base64 (Django's session data) is one word with its - and _, however many fall in it
     import base64, os
     sessions = {norm("'." + base64.urlsafe_b64encode(os.urandom(120)).decode().rstrip("=") + ":1vXyZq:sig'")
@@ -772,3 +778,519 @@ def test_microseconds_stored_for_a_duration_are_read_as_one():
     assert titles(row(15), row(15), row(15, child=2)) == ["INSERT core_sleep: child_id has a new value"]
     # 30 minutes in microseconds look like a date in epoch seconds, which is masked
     assert titles(row(1_800_000_000), row(1_800_000_000), row(1_900_000_000)) == ["INSERT core_sleep: duration has a new value"]
+
+
+def _at(took=0.1, at=1_798_000_000, **body):
+    r = rec(resp("/x", body))
+    r["t"].update(took=took, at=at)
+    return r
+
+
+def test_a_time_computed_differently_is_a_change():
+    day = lambda d, s="05.01": _at(expires=f"2026-12-{d}T10:00:{s}+00:00")
+    (e,) = compare(day(23), day(23, "05.90"), day(30, "06.20"))["edits"]
+    assert e.title == "GET /x: expires" and e.after == "2026-12-30T10:00:06.20+00:00 (7 days later)", e
+    (e,) = compare(_at(exp=1798020005), _at(exp=1798020006), _at(exp=1798023605))["edits"]
+    assert e.title == "GET /x: exp" and e.after == "1798023605 (1 hour later)", e
+    page = lambda t: rec(("response", "GET /p", {"status": 200, "type": "text/html", "body": f"<p>Until {t}</p>"}))
+    assert titles(*map(page, ("2026-12-23 10:00:05", "2026-12-23 10:00:06", "2026-12-23 11:30:05"))) == ["GET /p: body"]
+
+
+def test_a_time_that_moves_by_what_the_test_took_is_not_a_change():
+    at = lambda s, took=0.1: _at(took, now=f"2026-12-23T10:00:{s:02}.5Z")
+    assert titles(at(5), at(5), at(15)) == []
+    assert titles(at(5, 30), at(5), at(50, 30)) == []           # a slow test
+    assert titles(at(5), at(5), at(50)) == ["GET /x: now"]
+    assert titles(at(5), at(59), at(5)) == []                   # varies by itself
+    # a scenario that started at another instant, since head runs more tests
+    assert titles(at(5), at(5), _at(at=1_798_000_600, now="2026-12-23T10:10:05.5Z")) == []
+
+
+def test_times_in_another_order_are_not_a_change():
+    rows = lambda *days: rec(*(sql("INSERT INTO t (d) VALUES (?)", f"2026-12-{d} 10:00:00") for d in days))
+    assert titles(rows(10, 20), rows(10, 20), rows(20, 10)) == []
+    assert titles(rows(10, 20), rows(10, 20), rows(10, 21)) == ["INSERT t: d has a new value"]
+
+
+def test_a_time_stored_is_compared_by_instant_and_one_answered_also_by_how_it_is_written():
+    utc, rome = "datetime.datetime(2026, 12, 23, 10, 0, tzinfo=datetime.timezone.utc)", \
+        "datetime.datetime(2026, 12, 23, 11, 0, tzinfo=zoneinfo.ZoneInfo(key='Europe/Rome'))"
+    row = lambda v: rec(("sql", "", {"text": "INSERT INTO t (d) VALUES (%s)", "params": [v]}))
+    assert titles(row(utc), row(utc), row(rome)) == []
+    assert titles(row(utc), row(utc), row(utc.replace("23", "24"))) == ["INSERT t: d has a new value"]
+    z, plus = _at(d="2026-12-23T10:00:00Z"), _at(d="2026-12-23T10:00:00+00:00")
+    assert titles(z, z, plus) == ["GET /x: d"]
+    assert titles(_at(d="2026-12-23T10:00:00.1234Z"), _at(d="2026-12-23T10:00:00.5Z"), _at(d="2026-12-23T10:00:00.123Z")) == []
+
+
+def test_columns_are_named_in_sql_written_in_small_letters():
+    t = "insert into t(a, b) values (?, ?)"
+    assert titles(rec(sql(t, 1, 2)), rec(sql(t, 1, 2)), rec(sql(t, 1, 3))) == ["INSERT t: b has a new value"]
+
+
+def test_a_fixed_value_that_looks_random_is_compared():
+    price, plan = "price_1MqPXyzABC123def", "6f1c2d3e-0000-4000-8000-000000000001"
+    page = lambda price, plan, token: rec(resp("/pay", {"price": price, "plan": plan, "token": token}))
+    a, b = page(price, plan, "aB3dE5fG7hI9jK1lM3"), page(price, plan, "zY8xW6vU4tS2rQ0pO8")
+    assert titles(a, b, page(price, plan, "qQ1wW2eE3rR4tT5yY6")) == []
+    (e,) = compare(a, b, page("price_9ZzQQabcDEF456xyz", plan, "aB3dE5fG7hI9jK1lM3"))["edits"]
+    assert (e.title, e.before, e.after) == ("GET /pay: price", price, "price_9ZzQQabcDEF456xyz")
+    assert titles(a, b, page(price, plan[:-1] + "2", "aB3dE5fG7hI9jK1lM3")) == ["GET /pay: plan"]
+
+
+def test_a_random_value_next_to_a_fixed_one_in_the_same_text_is_not_a_change():
+    text = lambda token, fixed="price_1MqPXyzABC123def": rec(resp("/pay", {"url": f"/buy/{fixed}/{token}"}))
+    a, b = text("aB3dE5fG7hI9jK1lM3"), text("zY8xW6vU4tS2rQ0pO8")
+    assert titles(a, b, text("qQ1wW2eE3rR4tT5yY6")) == []
+    assert titles(a, b, text("qQ1wW2eE3rR4tT5yY6", "price_9ZzQQabcDEF456xyz")) == ["GET /pay: url"]
+
+
+def test_a_shorter_random_value_is_a_change():
+    token = lambda t: rec(("mock", "save", {"args": [t]}))
+    a, b = token("9f" * 32), token("3c" * 32)
+    assert titles(a, b, token("7a" * 32)) == []
+    (e,) = compare(a, b, token("7a" * 8))["edits"]
+    assert (e.title, e.before, e.after) == ("save: args[]", "64 random characters", "16 random characters")
+
+
+def test_compressed_data_a_few_characters_shorter_is_not_a_change():
+    """Django compresses session data before signing it (Healthchecks, one HEAD HEAD in three)."""
+    import base64
+    import random
+    draw = random.Random(1)
+    blob = lambda n: rec(sql("UPDATE s SET session_data = ?", base64.urlsafe_b64encode(draw.randbytes(n)).decode().rstrip("=")))
+    assert titles(blob(164), blob(164), blob(161)) == []
+    assert titles(blob(164), blob(164), blob(80)) == ["UPDATE s: session_data has a new value"]
+
+
+def test_a_number_that_becomes_a_boolean_or_a_fraction_is_a_change():
+    a = lambda v: rec(resp("/x", {"a": v}))
+    assert titles(a(1), a(1), a(True)) == titles(a(10), a(10), a(10.0)) == ["GET /x: a"]
+    assert titles(a(1), a(1), a(1)) == []
+
+
+def test_a_setting_in_milliseconds_is_not_a_measure():
+    a = lambda k, v: rec(resp("/x", {k: v}))
+    assert titles(a("timeout_ms", 10000), a("timeout_ms", 10000), a("timeout_ms", 10050)) == ["GET /x: timeout_ms"]
+    assert titles(a("render_ms", 10000), a("render_ms", 10000), a("render_ms", 10050)) == []
+
+
+def test_values_written_in_the_sql_itself_are_compared():
+    new = lambda a, b: titles(rec(a), rec(a), rec(b))
+    assert new(sql("UPDATE t SET n = n + 1 WHERE id = ?", 1), sql("UPDATE t SET n = n - 1 WHERE id = ?", 1)) == ["UPDATE t: n has a new value"]
+    assert new(sql("INSERT INTO t (a, b) VALUES (?, now())", 1), sql("INSERT INTO t (a, b) VALUES (?, NULL)", 1)) == ["INSERT t: b has a new value"]
+    assert new(sql("INSERT INTO t (a) VALUES (?), (?)", 1, 2), sql("INSERT INTO t (a) VALUES (?), (?), (?)", 1, 2, 3)) == ["INSERT t: number of rows"]
+    assert new(sql("DELETE FROM t WHERE a = 1"), sql("DELETE FROM t WHERE a = 2")) == ["DELETE t: query changed"]
+
+
+def test_columns_in_another_order_are_not_a_change_but_values_swapped_between_them_are():
+    a = sql("INSERT INTO t (a, b) VALUES (?, ?)", 1, 2)
+    assert titles(rec(a), rec(a), rec(sql("INSERT INTO t (b, a) VALUES (?, ?)", 2, 1))) == []
+    assert sorted(titles(rec(a), rec(a), rec(sql("INSERT INTO t (b, a) VALUES (?, ?)", 1, 2)))) == [
+        "INSERT t: a has a new value", "INSERT t: b has a new value"]
+    u = sql("UPDATE t SET a = ?, b = ? WHERE id = ?", 1, 2, 9)
+    assert titles(rec(u), rec(u), rec(sql("UPDATE t SET b = ?, a = ? WHERE id = ?", 2, 1, 9))) == []
+
+
+@pytest.mark.parametrize("write", ["%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%y %H:%M:%S GMT", "%a, %d %b %Y %H:%M:%S +0000",
+                                   "%a %b %d %H:%M:%S %Y", "%d/%b/%Y:%H:%M:%S +0000", "%Y%m%dT%H%M%SZ",
+                                   "%m/%d/%Y %X", "[%m/%d/%y %I:%M:%S %p]", "%Y/%m/%d %H:%M:%S", "%b %d, %Y %H:%M:%S", "%B %d, %Y at %I:%M:%S %p",
+                                   "%d %b %Y %H:%M:%S", "%d-%B-%Y %H:%M:%S"])
+def test_times_as_protocols_and_people_write_them_are_times(write):
+    from datetime import datetime, timedelta
+    at = lambda s: rec(resp("/x", {"expires": (datetime(2026, 12, 2, 10, 10, 3) + timedelta(seconds=s)).strftime(write)}))
+    assert titles(at(0), at(0), at(1)) == []            # head a second slower (Baby Buddy, the Expires header)
+    (e,) = compare(at(0), at(0), at(3600))["edits"]
+    assert e.title == "GET /x: expires" and "1 hour later" in e.after
+
+
+FAKER_PAGE = """<!DOCTYPE html><html><head><title>Dashboard - {name}</title></head><body>
+<nav>{user}</nav>
+<h1>{name}</h1>
+<ul>
+{items}
+</ul>
+<p>Total: {total}</p>
+<a href="{link}">Export</a>
+</body></html>"""
+
+
+def page(name, user, items=2, total=10, link="/export", more=""):
+    rows = "\n".join(f"<li>\nEntry {name} {i}\n</li>" for i in range(items))
+    return rec(resp("/", FAKER_PAGE.format(name=name, user=user, items=rows, total=total, link=link) + more))
+
+
+def test_a_page_with_random_text_of_random_length_is_still_compared():
+    """Names made by Faker have two words or three: the whole page was left out (52 pages of Baby Buddy)."""
+    a, b = page("Kevin Hill", "mmorris"), page("Mary Ann Smith", "michael shields", items=3)
+    assert titles(a, b, page("Kevin Hill", "mmorris")) == []
+    assert titles(a, b, page("Dr. John Q. Public", "x y z", items=5)) == []        # drawn again: still random
+    assert titles(a, b, page("Jo Li", "kelly21", items=1)) == []
+    for changed in (dict(total=99), dict(link="https://evil.example"), dict(more="<p>New warning</p>")):
+        for name, user in (("Kevin Hill", "mmorris"), ("Dr. John Q. Public", "x y z")):
+            (e,) = compare(a, b, page(name, user, **changed))["edits"]
+            assert e.title == "GET /: body"
+            assert str(next(iter(changed.values()))).strip("</p>") in e.after and "John" not in e.after, e.after
+
+
+def test_a_line_with_random_text_of_random_length_is_still_compared():
+    a, b = (rec(resp("/", {"m": f"{who} logged in"})) for who in ("Kevin Hill", "Mary Ann Smith"))
+    assert titles(a, b, rec(resp("/", {"m": "Jo Q Li logged in"}))) == []
+    assert titles(a, b, rec(resp("/", {"m": "Kevin Hill logged out"}))) == ["GET /: m"]
+
+
+def test_what_varies_by_itself_is_not_shown_as_the_change():
+    f = lambda user, child: rec(resp("/", f"<html><body><p>Timer created by {user}</p><p>Child: {child}</p></body></html>"))
+    (e,) = compare(f("elizabeth46", "Ann"), f("jamesharris", "Ann"), f("dawnchavez", "none"))["edits"]
+    assert "elizabeth46" not in e.before + e.after and "dawnchavez" not in e.before + e.after
+    assert "Ann" in e.before and "none" in e.after
+
+
+@pytest.mark.parametrize("scheme, before, after", [
+    ("pbkdf2_sha256${}$SALT$B64=", "870000", "1000"), ("{}$870000$SALT$B64=", "pbkdf2_sha256", "pbkdf2_sha1"),
+    ("$2b${}$BCRYPT", "12", "04"), ("bcrypt_sha256$$2b${}$BCRYPT", "12", "04"), ("scrypt${}$SALT$8$1$B64==", "16384", "1024"),
+    ("argon2$argon2id$v=19$m=102400,t={},p=8$SALT$B64", "2", "1"), ("$argon2id$v=19$m={},t=3,p=4$SALT$B64", "65536", "1024"),
+    ("scrypt:{}:8:1$SALT$HEX", "32768", "1024"), ("pbkdf2:sha256:{}$SALT$HEX", "600000", "1000")])
+def test_a_weaker_password_hash_is_a_change_and_another_salt_is_not(scheme, before, after):
+    import base64
+    import random
+    import string
+    draw = random.Random(7)
+
+    def made(cost):
+        letters = lambda n: "".join(draw.choice(string.ascii_letters + string.digits) for _ in range(n))
+        text = scheme.format(cost).replace("SALT", letters(22)).replace("BCRYPT", letters(53)).replace("HEX", draw.randbytes(32).hex())
+        return rec(sql("UPDATE u SET password = ?", text.replace("B64", base64.b64encode(draw.randbytes(32)).decode().rstrip("="))))
+    for _ in range(40):
+        assert titles(made(before), made(before), made(before)) == []
+        (e,) = compare(made(before), made(before), made(after))["edits"]
+        assert e.title == "UPDATE u: password has a new value" and before in e.before and after in e.after
+
+
+def test_a_sql_value_with_a_random_part_still_says_the_rest():
+    ins = lambda v: {"t": {"scenario": "t", "ok": True, "error": "", "effects": [
+        ["sql", "", {"text": "INSERT INTO log (note) VALUES (?)", "params": [v], "site": "a.py:3"}]]}}
+    a, b = "Kevin paid 20 euro for order 7", "Laura paid 20 euro for order 7"
+    assert not compare(ins(a), ins(b), ins(a))["edits"]
+    assert not compare(ins(a), ins(b), ins("Marta paid 20 euro for order 7"))["edits"]
+    got = compare(ins(a), ins(b), ins("Kevin paid 25 euro for order 7"))["edits"]
+    assert [(e.before, e.after) for e in got] == [("Kevin paid 20 euro for order 7", "Kevin paid 25 euro for order 7")]
+
+
+def test_large_values_take_no_longer_than_their_size():
+    """One pattern tried from every letter of a long word: 80,000 of them took 20 seconds, each time the value was read."""
+    import time
+
+    from pentimenti.report import render
+    fields = (("sql", lambda t: ["sql", "", {"text": "INSERT INTO a (b) VALUES (?)", "params": [t], "site": "a.py:3"}]),
+              ("file", lambda t: ["file", "write ./out.txt", {"content": t}]))
+    for kind, effect in fields:
+        for c in "a4- .\n<":
+            old, new = c * 100_000, c * 50_000 + "Q" + c * 49_999
+            start = time.perf_counter()
+            one = lambda t: {"t": {"scenario": "t", "ok": True, "error": "", "effects": [effect(t)]}}
+            r = compare(one(old), one(old), one(new))
+            r.update(base="a", head="b")
+            render(r)
+            assert time.perf_counter() - start < 5, (kind, c)
+
+
+def test_an_empty_statement_is_not_a_change():
+    one = lambda *q: {"t": {"scenario": "t", "ok": True, "error": "", "effects": [["sql", "", {"text": t, "params": [], "site": "a.py:3"}] for t in q]}}
+    assert not compare(one(";", "SELECT 1"), one(";", "SELECT 1"), one("SELECT 1"))["edits"]
+
+
+def test_a_duration_inside_a_text_moves_by_itself_too():
+    """linkding logs "Load duration: 0:00:00.000080"."""
+    one = lambda t: {"t": {"scenario": "t", "ok": True, "error": "", "effects": [["log", "debug app", {"message": t}]]}}
+    moved = lambda a, b: len(compare(one(a), one(a), one(b))["edits"])
+    assert not moved("Load duration: 0:00:00.000080", "Load duration: 0:00:00.000028")
+    assert moved("Load duration: 0:00:00.000080", "Load duration: 0:00:02.000028")
+    assert moved("Load duration: 0:00:00.000080", "Save duration: 0:00:00.000028")
+    assert moved("Limit 1:00:00.500000", "Limit 2:00:00.500000")
+
+
+def test_a_counter_in_the_names_of_parameters_is_not_a_change():
+    """datasette numbers them with a counter that never restarts: 1,954 of its 5,576 tests differed."""
+    def one(n, value="7", more="", trace=None):
+        a, b = f"a0__ds_a17_1_reason_{n}", f"_ds_id_{n + 1}"
+        return {"t": {"scenario": "t", "ok": True, "error": "", "effects": [
+            ["sql", "", {"text": f"SELECT :{a} AS reason, x::text FROM t WHERE id = :{b}{more} OR id = %({b})s", "params": [f"{a}=ok", f"{b}={value}"], "site": ""}],
+            ["response", "GET /x", {"status": 200, "body": json.dumps({"params": {a: "ok", **({"extra": 1} if trace else {})}})}]]}}
+    changed = lambda *a: [e.title for e in compare(*a)["edits"]]
+    assert not changed(one(13203), one(9), one(9653))
+    assert not changed(one(13203), one(13203 + 1), one(9653))
+    assert changed(one(1), one(9), one(5, value="8")) == ["SELECT t: parameter 2 has a new value"]
+    assert changed(one(1), one(9), one(5, more=" + 1")) == ["SELECT t: query changed"]
+    assert changed(one(1), one(9), one(5, trace=1)) == ["GET /x: new field params.extra"]
+
+
+def test_a_with_statement_is_named_by_what_it_leads_to():
+    from pentimenti.compare import sql_label
+    assert sql_label("WITH a AS ( SELECT x FROM t WHERE n = '(' ), b AS ( SELECT 1 ) SELECT * FROM b JOIN a") == "SELECT b"
+    assert sql_label("WITH a AS ( SELECT x FROM t ) INSERT INTO u SELECT * FROM a") == "INSERT u"
+    assert sql_label("WITH a AS ( DELETE FROM t RETURNING x ) SELECT * FROM a").startswith("WITH")
+
+
+def test_waiting_for_a_server_of_the_tests_is_not_a_change():
+    def one(tries, last="200", host="127.0.0.1"):
+        calls = ["raised ConnectError"] * tries + [last]
+        return {"t": {"scenario": "t", "ok": True, "error": "", "effects": [["http", f"GET {host}/up", {"status": s, "body": None}] for s in calls]}}
+    assert not compare(one(2), one(2), one(5))["edits"] and not compare(one(2), one(2), one(0))["edits"]
+    assert compare(one(2), one(2), one(2, last="500"))["edits"]
+    poll = lambda n, last="200", verb="GET": rec(*[("http", f"{verb} 127.0.0.1/ran", {"status": "200", "body": None})] * n,
+                                                 ("http", f"{verb} 127.0.0.1/ran", {"status": last, "body": None}))
+    assert not compare(poll(1), poll(2), poll(4))["edits"]          # already asked more or fewer times by itself
+    assert compare(poll(1), poll(1), poll(2))["edits"] and compare(poll(2), poll(2), poll(1))["edits"]      # now asked twice, or once
+    assert compare(poll(1), poll(2), poll(4, last="500"))["edits"] and compare(poll(1, verb="POST"), poll(1, verb="POST"), poll(2, verb="POST"))["edits"]
+    far = compare(one(0, host="api.x.io"), one(0, host="api.x.io"), one(3, host="api.x.io"))
+    assert far["outside"]["api.x.io"]["effects"] == 4       # a server elsewhere: still said, apart
+
+
+def test_a_read_that_runs_by_itself_more_or_fewer_times():
+    """datasette reads its catalog again at most once a second: in which tests that falls changes at every run."""
+    def one(*reading, table="catalog", every=()):
+        return {f"t{i}": {"scenario": f"t{i}", "ok": True, "error": "", "effects": [
+            ["sql", "", {"text": t, "params": [], "site": ""}] for t in
+            ["SELECT 1"] + [f"SELECT x FROM {table}"] * (i in reading) + ["SELECT y FROM users"] * (i in every)]} for i in range(40)}
+    r = compare(one(1, 5, 9), one(2, 6, 9), one(3, 7, 9))
+    assert not r["edits"] and r["restless"] == {"SELECT catalog": 4}
+    from pentimenti.report import render
+    r.update(base="a", head="b")
+    assert "1 database read not counted" in render(r) and "SELECT catalog (4)" in render(r)
+    assert compare(one(1, 5, 9), one(2, 6, 9), one(*range(40)))["edits"]            # far more often than by itself
+    assert compare(one(1, 5, 9), one(2, 6, 9), one(3, 7, 9, every=(8,)))["edits"]   # another read
+    assert compare(one(1), one(1), one(1, 2))["edits"]
+    assert compare(one(1), one(2, 1), one(1, 3))["edits"]                           # seen to vary once: not enough
+
+
+@pytest.mark.parametrize("text, params, seen", [
+    ("SELECT a FROM t WHERE x = :p1 AND y = :p2", ["p1=A", "p2=B"], False),
+    ("SELECT a FROM t WHERE x = :p7 AND y = :p9", ["p7=A", "p9=B"], False),     # only renamed
+    ("SELECT a FROM t WHERE x = :p2 AND y = :p1", ["p1=A", "p2=B"], True),      # swapped
+    ("SELECT a FROM t WHERE x = :p1 AND y = :p1", ["p1=A"], True),              # one used twice
+    ("SELECT a FROM t WHERE x = :p7 AND y = :p9", ["p7=A", "p9=C"], True),
+])
+def test_renamed_parameters_do_not_hide_a_change(text, params, seen):
+    one = lambda t, p: {"t": {"scenario": "t", "ok": True, "error": "", "effects": [["sql", "", {"text": t, "params": p, "site": ""}]]}}
+    old = one("SELECT a FROM t WHERE x = :p1 AND y = :p2", ["p1=A", "p2=B"])
+    assert bool(compare(old, old, one(text, params))["edits"]) is seen
+
+
+def test_work_in_a_thread_that_no_test_waits_for():
+    """datasette leaves a write to its thread, and the test ends: the write falls in that test or in the next one."""
+    def one(**at):
+        return {k: {"scenario": k, "ok": True, "error": "", "effects": [["sql", "", {"text": t, "params": p, "site": ""}] for t, p in
+                [("INSERT INTO log (a) VALUES (?)", ["1"])] + at.get(k, [])]} for k in "abcdefgh"}
+    gone, other = ("DELETE FROM t WHERE id = ?", ["1"]), ("DELETE FROM t WHERE id = ?", ["2"])
+    # Between the two base runs one of them moved, from f to g; then one moves on head, from b to c or back
+    for old, new in (("b", "c"), ("c", "b")):
+        r = compare(one(**{old: [gone]}, f=[gone]), one(**{old: [gone]}, g=[gone]), one(**{new: [gone]}, f=[gone]))
+        assert not r["edits"] and r["moved"] == {"DELETE t": 1}
+        r = compare(one(**{old: [gone]}), one(**{new: [gone]}), one(**{old: [gone]}))
+        assert not r["edits"] and not r["moved"]
+    from pentimenti.report import render
+    a, b = one(b=[gone], f=[gone]), one(b=[gone], g=[gone])
+    r = compare(a, b, one(c=[gone], f=[gone]))
+    r.update(base="a", head="b")
+    assert "1 effect not counted" in render(r) and "DELETE t (1)" in render(r)
+    assert compare(a, b, one(f=[gone]))["edits"]                            # it does not happen at all
+    assert compare(a, b, one(b=[gone], c=[gone], f=[gone]))["edits"]        # it happens twice
+    assert compare(a, b, one(c=[other], f=[gone]))["edits"]                 # another row
+    assert compare(a, b, one(d=[gone], f=[gone]))["edits"]                  # not the next test
+
+
+def test_a_condition_turned_around_is_not_work_that_moved():
+    """`if active` becomes `if not active`: the email of the test with an active user is sent in the next one."""
+    def one(who):
+        return {k: {"scenario": k, "ok": True, "error": "", "effects": [["response", "POST /x", {"status": 200, "body": {"ok": 1}}]] + (
+                [["email", "to a@b.c", {"subject": "Hi", "body": "x"}], ["sql", "", {"text": "INSERT INTO t (a) VALUES (%s)", "params": [1], "site": ""}]]
+                if k == who else [])} for k in "abcd"}
+    r = compare(one("b"), one("b"), one("c"))
+    assert not r["moved"] and {e.kind for e in r["edits"]} == {"email", "sql"} and len(r["edits"]) == 4
+    assert len(compare(one("b"), one("b"), one("c"), one("c"))["edits"]) == 4
+
+
+def test_a_counter_does_not_pass_for_work_that_moved():
+    """The call of one scenario holds the number that the next one held in the first run."""
+    def one(start, *extra):
+        return {k: {"scenario": k, "ok": True, "error": "", "effects":
+                    [["mock", "send", {"args": [f"n_{start + i}"]}]] + [["sql", "", {"text": "SELECT 1", "params": [], "site": ""}]] * (k in extra)}
+                for i, k in enumerate("abcd")}
+    r = compare(one(5), one(4, "b", "c"), one(9))
+    assert not [e for e in r["edits"] if e.kind == "mock"], r["edits"]
+    r = compare(one(5), one(9), one(4, "b", "c"))
+    assert not [e for e in r["edits"] if e.kind == "mock"], r["edits"]
+
+
+def test_the_decimals_of_a_number_are_not_a_date():
+    assert norm("4.1734567890") == "4.1734567890" and norm("at 1734567890.123") == "at <timestamp>"
+    one = lambda ms: rec(("response", "GET /x", {"status": 200, "body": json.dumps({"query_ms": ms})}))
+    assert not compare(one(2.476763002), one(2.1345678), one(4.1734567890))["edits"]
+
+
+def test_what_either_run_of_the_old_version_did_is_not_new():
+    run = lambda n, *more: rec(*[sql("INSERT INTO log (a) VALUES (?)", 1)] * n, *more)
+    assert not compare(run(1), run(2), run(2))["edits"] and not compare(run(2), run(1), run(1))["edits"]
+    assert compare(run(1), run(2), run(3))["edits"] and compare(run(2), run(1), run(0))["edits"]
+    other = sql("DELETE FROM users WHERE id = ?", 5)
+    assert [e.title for e in compare(run(1), run(2), run(2, other))["edits"]] == ["DELETE users now also runs"]
+    assert [e.title for e in compare(run(1, other), run(2, other), run(2))["edits"]] == ["DELETE users no longer runs"]
+
+
+def test_a_change_that_does_not_repeat_is_set_aside():
+    a, b, x = (sql("INSERT INTO log (a) VALUES (?)", v) for v in (1, 2, 3))
+    both = lambda one, two: {**{"t": rec(one)["t"]}, "u": {**rec(two)["t"], "scenario": "u"}}
+    old = both(a, a)
+    r = compare(old, old, both(b, b), both(b, a))
+    assert [(e.title, e.scenarios) for e in r["edits"]] == [("INSERT log: a has a new value", {"t"})]
+    assert r["changed"] == 1 and r["once"] == {"INSERT log: a has a new value": 1}
+    assert not compare(old, old, both(b, b), old)["edits"]
+    assert len(compare(old, old, both(b, b), both(b, b))["edits"][0].scenarios) == 2
+    assert compare(old, old, both(b, a), both(x, a))["edits"]       # another value: it changed both times
+
+
+def test_a_random_key_in_a_file():
+    """linkding makes one per test: its lines, cut into words where a + or a / falls, were 3 or 4."""
+    import base64
+    import random
+    def key(seed, kind="PRIVATE KEY"):
+        b = base64.b64encode(random.Random(seed).randbytes(138)).decode()
+        text = f"-----BEGIN {kind}-----\n" + "\n".join(b[i:i + 64] for i in range(0, len(b), 64)) + f"\n-----END {kind}-----\n"
+        return rec(("file", "write k.pem", {"content": text}))
+    assert not any(compare(key(3 * i), key(3 * i + 1), key(3 * i + 2))["edits"] for i in range(300))
+    assert compare(key(1), key(1), key(2))["edits"]                                     # a key fixed in the code
+    assert compare(key(1), key(2), key(3, "CERTIFICATE"))["edits"]
+
+
+@pytest.mark.parametrize("form", ["/web/%Y%m%d%H%M%S/https://x.io", "backup_%Y%m%d_%H%M%S.sql", "dump-%Y%m%d-%H%M%S", "a %Y%m%dT%H%M%S b"])
+def test_a_time_written_without_separators(form):
+    """linkding links to web.archive.org/web/20261222115204/: a page with ten of them differed when the second turned."""
+    from datetime import datetime, timedelta
+    at = lambda s: rec(("response", "GET /x", {"status": 200, "body": {"url": (datetime(2026, 12, 22, 11, 52, 4) + timedelta(seconds=s)).strftime(form)}}))
+    assert "<time>" in norm(datetime(2026, 12, 22, 11, 52, 4).strftime(form))
+    assert not compare(at(0), at(0), at(1))["edits"] and not compare(at(0), at(10), at(1))["edits"]
+    assert compare(at(0), at(10), at(86400))["edits"]
+
+
+def test_a_number_as_long_as_a_time_is_left_alone():
+    for n in ("20261399115204", "20261222116004", "120261222115204", "20261222115204123", "v20261222115204", "1.20261222115204", "20260230115204"):
+        assert norm("order " + n) == "order " + n
+
+
+def test_a_signature_that_happens_to_hold_no_digit():
+    """One in 250 of the 27 letters itsdangerous writes; CTFd in random order met one."""
+    one = lambda sig: rec(("response", "GET /x", {"status": 200, "body": {"code": f"IjEyMzQ1Njc4OTAxMjM0NTY3ODkwIg.aUkqVA.{sig}"}}))
+    a, b, none = "pYh1catfYLUEk2yCZocuNTjL9Vs", "aQ7LcatfYL4EkNyC3ocuNTjLiVx", "pYhLcatfYLUEkNyCZocuNTjLiVs"
+    assert not compare(one(a), one(b), one(none))["edits"] and not compare(one(none), one(b), one(a))["edits"]
+    assert compare(one(a), one(a), one(none))["edits"]
+    jwt = lambda sig: norm(f"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.{sig}")
+    assert jwt(none).endswith(".<token>") and jwt(a) == jwt(none)
+
+
+def test_a_random_word_that_happens_to_hold_no_digit():
+    import random
+    import string
+    r = random.Random(4)
+    words = ["".join(r.choices(string.ascii_letters, k=32)) for _ in range(4000)]
+    assert sum(norm(w) != "<token>" for w in words) < 600
+    for name in ("XMLHttpRequestEventTarget", "HTTPServerRequestHandler", "getElementsByClassName", "BookmarkSharedViewPerformanceTestCase",
+                 "CONTENT_SECURITY_POLICY", "HTTPSConnectionPool", "GroupUserAPIReadOnly"):
+        assert norm(name) == name
+    one = lambda w: rec(("response", "GET /x", {"status": 200, "body": {"title": w}}))
+    assert compare(one(words[0]), one(words[0]), one(words[1]))["edits"]        # the same in both base runs: not random
+
+
+def _statements(*rows):
+    return [["sql", "", {"text": t, "params": list(p), "site": ""}] for t, p in rows]
+
+
+def test_one_read_that_varies_does_not_hide_the_values_written():
+    """On datasette a cache read once more in one base run was enough: every value of that scenario went uncompared."""
+    write, read = "INSERT INTO t (name) VALUES (?)", ("SELECT a FROM cache", ())
+    one = lambda name, reads: rec(*_statements((write, [name]), *[read] * reads))
+    assert not compare(one("a", 1), one("a", 2), one("a", 1))["edits"]
+    assert titles(one("a", 1), one("a", 2), one("b", 1)) == ["INSERT t: name has a new value"]
+    assert "INSERT t: name has a new value" in titles(one("a", 1), one("a", 2), one("b", 2))
+
+
+def test_the_same_rows_in_another_order_are_not_values_that_vary():
+    """Two rows written the other way round in the second base run, and any value of either would have passed."""
+    text = "INSERT INTO t (name, pages) VALUES (?, ?)"
+    one = lambda *rows: rec(*_statements(*((text, r) for r in rows)))
+    a, b = ["left", "1"], ["right", "2"]
+    assert not compare(one(a, b), one(b, a), one(a, b))["edits"] and not compare(one(a, b), one(b, a), one(b, a))["edits"]
+    assert compare(one(a, b), one(b, a), one(a, ["altered", "2"]))["edits"]
+    assert compare(one(a, b), one(b, a), one(a, ["right", "3"]))["edits"]
+    # and in many scenarios, where a number that varies is taken for a clock everywhere
+    many = lambda *rows: {k: {**r, "scenario": k} for r in one(*rows).values() for k in "abcde"}
+    assert compare(many(a, b), many(b, a), many(a, ["right", "3"]))["edits"]
+
+
+def test_an_id_the_code_gives_is_compared_though_automatic_ones_move():
+    more = ("INSERT INTO log (a) VALUES (?)", ["x"])
+    one = lambda i, *extra: rec(*_statements(("INSERT INTO t (id, name) VALUES (?, ?)", [i, "n"]), ("UPDATE t SET a = 1 WHERE id = ?", [i]), *extra))
+    found = titles(one("1"), one("1"), one("2", more))
+    assert "INSERT t: id has a new value" in found and not any(t.startswith("UPDATE") for t in found)
+
+
+def test_one_item_that_varies_does_not_hide_the_others():
+    """HTTPie runs pip with a random folder among its arguments: any other argument could change unseen."""
+    run = lambda tmp, flag="--prefer-binary": rec(("process", "python", {"argv": ["python", "-m", "pip", flag, f"--prefix=/x/{tmp}/plugins"]}))
+    assert not compare(run("aqwe"), run("bzxc"), run("cplm"))["edits"]
+    assert compare(run("aqwe"), run("bzxc"), run("aqwe", "--altered"))["edits"]
+    assert compare(run("aqwe"), run("bzxc"), run("cplm", "--altered"))["edits"]
+    users = lambda *seen: rec(("response", "GET /users", {"status": 200, "body": json.dumps([{"name": n, "seen": s} for n, s in zip("abc", seen)])}))
+    assert not compare(users("x", "one", "two"), users("y", "one", "two"), users("z", "one", "two"))["edits"]
+    assert compare(users("x", "one", "two"), users("y", "one", "two"), users("x", "one", "three"))["edits"]
+
+
+def test_a_number_that_varies_in_a_few_scenarios_is_compared_in_the_others():
+    """In CTFd four tests of 1,792 rows gave another `hidden` by chance, and a user made hidden went unreported in all."""
+    text = "INSERT INTO users (name, hidden) VALUES (?, ?)"
+    one = lambda *hidden: {f"t{i}": {"scenario": f"t{i}", "ok": True, "error": "", "effects": _statements((text, [f"n{i}", h]))} for i, h in enumerate(hidden)}
+    r = compare(one("0", "0", "0", "0", "0", "0"), one("1", "1", "1", "1", "0", "0"), one("0", "0", "0", "0", "0", "1"))
+    assert [(e.title, e.scenarios) for e in r["edits"]] == [("INSERT users: hidden has a new value", {"t5"})]
+    assert not compare(one("0", "0", "0", "0"), one("1", "1", "1", "1"), one("2", "0", "1", "0"))["edits"]
+
+
+def _counted(rows, reads):
+    """One scenario for each pair: how many rows its test creates, and how many times it reads a table."""
+    return {f"t{i}": {"scenario": f"t{i}", "ok": True, "error": "", "effects": _statements(
+        *[("INSERT INTO recipes (id) VALUES (?)", [f"'{n:032x}'"]) for n in range(m)], *[("SELECT a FROM foods", ())] * k)}
+        for i, (m, k) in enumerate(zip(rows, reads))}
+
+
+def test_counts_that_follow_the_seed_are_compared():
+    """Mealie's tests create a random number of rows: other counts with another seed, the same with the same one. Taken
+    for chance, 141 of 150 reads and 44 of 150 writes gone from a scenario went unreported."""
+    a, b, reads, other = [3, 5, 2, 4, 6, 3, 5, 2, 4, 6], [4, 3, 3, 5, 2, 6, 4, 5, 3, 1], [1, 2, 3, 1, 2, 3, 1, 2, 3, 1], [2, 1, 1, 3, 1, 2, 3, 1, 1, 2]
+    base, again = _counted(a, reads), _counted(b, other)
+    assert not compare(base, again, base)["edits"]
+    r = compare(base, again, _counted(a, [1, 2, 2] + reads[3:]))
+    assert not r["restless"] and [(e.title, e.scenarios) for e in r["edits"]] == [("SELECT foods no longer runs", {"t2"})]
+    r = compare(base, again, _counted(a, [2, 1, 2] + reads[3:]))        # three of ten, and still the code's
+    assert {s for e in r["edits"] for s in e.scenarios} == {"t0", "t1", "t2"}
+    r = compare(base, again, _counted([4] + a[1:], reads))              # as many as with the other seed
+    assert [(e.title, e.scenarios) for e in r["edits"]] == [("INSERT recipes now also runs", {"t0"})]
+    r = compare(base, again, _counted(a[:4] + [5] + a[5:], reads))
+    assert [(e.title, e.scenarios) for e in r["edits"]] == [("INSERT recipes no longer runs", {"t4"})]
+
+
+def test_counts_that_vary_by_chance_are_not():
+    """Neither run of the old version says how many there will be in the next, though it has the seed of the first."""
+    one = lambda *more: _counted([1] * 40, [1 + (i in more) for i in range(40)])
+    r = compare(one(1, 5, 9, 13, 17), one(2, 6, 10, 14, 18), one(3, 7, 11, 15, 19))
+    assert not r["edits"] and r["restless"] == {"SELECT foods": 10}
+
+
+def test_a_random_price_is_not_a_clock():
+    """A test that draws a price at random gave another one with the other seed, and no price of that statement was compared."""
+    text = "INSERT INTO items (name, price) VALUES (?, ?)"
+    one = lambda *prices: {f"t{i}": {"scenario": f"t{i}", "ok": True, "error": "", "effects": _statements((text, [f"n{i}", p]))} for i, p in enumerate(prices)}
+    base, again = one("7.31", "4.05", "10.0", "20.0"), one("2.18", "9.77", "10.0", "20.0")
+    assert not compare(base, again, base)["edits"]
+    r = compare(base, again, one("7.31", "4.05", "10.0", "25.0"))
+    assert [(e.title, e.before, e.after, e.scenarios) for e in r["edits"]] == [("INSERT items: price has a new value", "20.0", "25.0", {"t3"})]
+    # an elapsed time is another one at every run, and may be the same twice by chance
+    assert not compare(one("0.31", "0.05", "0.1"), one("0.18", "0.77", "0.1"), one("0.22", "0.41", "0.2"))["edits"]

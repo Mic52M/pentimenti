@@ -18,11 +18,23 @@ MAX_TEXT = 400_000
 
 _lock = threading.RLock()
 _current = None
+_tick = time.perf_counter       # kept from here on: a test may put a clock of its own in its place
 _count = 0
 _order = {}
 
 
 _in_class = {}
+
+
+def _is_worker():
+    """Whether this process runs its share of the tests next to others."""
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        return True
+    try:
+        import multiprocessing
+        return multiprocessing.parent_process() is not None
+    except Exception:
+        return False
 
 
 def _place(name):
@@ -32,12 +44,7 @@ def _place(name):
     the test's place in it. Otherwise its place in this process."""
     if name in _order:
         return _order[name] + 1
-    try:
-        import multiprocessing
-        worker = multiprocessing.parent_process() is not None
-    except Exception:
-        worker = False
-    if not worker:
+    if not _is_worker():
         return _count
     cls = name.rsplit(".", 1)[0]
     _in_class[cls] = _in_class.get(cls, 0) + 1
@@ -83,9 +90,10 @@ def _bytes(b):
         except Exception:
             pass
     t = b.decode("utf8", "replace")
-    if t.count("\ufffd") <= len(t) // 100:
+    if t.count("\ufffd") <= len(t) // 100 and (len(t) < 1000 or t.count("\0") <= len(t) // 10):
         return t
-    return f"<{len(b)} bytes of binary data>"
+    import hashlib
+    return f"<{len(b)} bytes of binary data, sha1 {hashlib.sha1(b).hexdigest()[:8]}>"
 
 
 def _plain(v):
@@ -109,6 +117,27 @@ def _seed(name):
     z = zlib.crc32((SEED + name).encode())
     _prng.seed(z)
     random.seed(z)
+
+
+_entropy = os.urandom       # the system's, before it is pinned
+
+
+def p_tempfile(m):
+    """With the same seed tempfile draws the names of the run before. Where that run left its files, each new run takes
+    one attempt more, and after TMP_MAX of them, 20 in recent Pythons, the app gets no name at all. The first name of
+    each call stays pinned; when it is taken, the next ones are random for real."""
+    orig = m._get_candidate_names
+
+    def names(first):
+        yield first
+        while True:
+            yield "".join(m._RandomNameSequence.characters[b % 37] for b in _entropy(8))
+
+    def _get_candidate_names():
+        got = orig()
+        return names(next(got)) if type(got) is m._RandomNameSequence else got
+
+    m._get_candidate_names = _get_candidate_names
 
 
 def _pin_randomness():
@@ -175,7 +204,7 @@ def begin(name, expect=None):
     _seed(name)
     _writes.clear()
     _teardown(False)
-    _current = {"scenario": name, "effects": [], "ok": True, "error": ""}
+    _current = {"scenario": name, "effects": [], "ok": True, "error": "", "at": time.time(), "took": _tick()}
     if expect:
         _current["expect"] = expect
     return True
@@ -187,6 +216,14 @@ def end(ok=True, error=""):
     _map_restart()
     if cur is None:
         return
+    cur.pop("files", None)
+    for settle in cur.pop("late", ()):
+        try:
+            settle()
+        except Exception:
+            pass
+    cur["took"] = round(_tick() - cur["took"], 2)
+    _seed("after " + cur["scenario"])       # what runs next, outside a test, must not depend on how many numbers this one drew
     _after = cur["scenario"]
     error = str(error)
     if len(error) > 4000:   # an assertion may print a whole page after the line that names it
@@ -330,9 +367,20 @@ def _watch_lines():
 
 
 # ------------------------------------------------------------------- probes
+def _unseen(f):
+    """A warning is attributed to the code that called the function that warns, and projects filter warnings by module.
+    A frame that Python takes for one of its import system is skipped when it looks for that code."""
+    try:
+        f.__code__ = f.__code__.replace(co_filename="<frozen importlib._bootstrap_external>")
+    except Exception:
+        pass
+    return f
+
+
 def _wrap(owner, name, before=None, after=None, failed=None):
     orig = getattr(owner, name)
 
+    @_unseen
     def wrapper(*a, **k):
         if before:
             try:
@@ -489,12 +537,58 @@ async def _pin_sequences_async(run, dbname):
         _busy.on = False
 
 
-def _sql(sql, params, many=False):
+ROWS = 200      # rows of one executemany recorded in full
+
+
+def _flat(p):
+    return [f"{k}={_value(v)}" for k, v in p.items()] if isinstance(p, dict) else [_value(x) for x in p]
+
+
+def _passing(rows, effect):
+    """The rows of a generator, noted as the driver takes them. To read them beforehand would leave none to write."""
+    import hashlib
+    n, seen, rest = 0, [], hashlib.sha1(b"[")
     try:
-        flat = lambda p: [f"{k}={_value(v)}" for k, v in p.items()] if isinstance(p, dict) else [_value(x) for x in p]
+        for row in rows:
+            n += 1
+            try:
+                if n <= ROWS:
+                    seen += _flat(row)
+                else:
+                    rest.update((", " * (n > ROWS + 1) + repr(_flat(row))).encode("utf8", "replace"))
+            except Exception:
+                seen.append(repr(row))
+            yield row
+    finally:
+        try:
+            rest.update(b"]")
+            effect["params"] = _plain([f"{n} rows", *seen, *(["sha1:" + rest.hexdigest()[:8]] if n > ROWS else [])] if n else [])
+        except Exception:
+            pass
+
+
+def _sql_call(sql, a, k, names, many):
+    """Record a statement given its arguments, and return them as they are to be handed on."""
+    name = 0 if a else next((n for n in names if n in k), None)
+    params = a[0] if a else k.get(name)
+    if not many or name is None or hasattr(params, "__len__") or not hasattr(params, "__iter__"):
+        return a, k, _sql(sql, params, many)
+    effect = _sql(sql, (), many)
+    if effect is None:
+        return a, k, None
+    rows = _passing(params, effect)
+    return ((rows, *a[1:]), k, effect) if a else (a, {**k, name: rows}, effect)
+
+
+def _sql(sql, params, many=False):
+    import hashlib
+    flat = _flat
+    try:
         params = params or []
         if many and isinstance(params, (list, tuple)) and params and isinstance(params[0], (list, tuple, dict)):
-            p = [f"{len(params)} rows"] + [x for row in params[:20] for x in flat(row)]
+            p = [f"{len(params)} rows"] + [x for row in params[:ROWS] for x in flat(row)]
+            if len(params) > ROWS:      # the rest as a fingerprint
+                p.append("sha1:" + hashlib.sha1(repr([flat(row) for row in params[ROWS:]]).encode("utf8", "replace")).hexdigest()[:8])
         else:
             p = flat(params)
     except Exception:
@@ -517,7 +611,8 @@ def _teardown(on):
 
 
 def _wrote(conn, effect, sql):
-    if effect is not None and not _no_write.match(str(sql)):
+    if effect is not None and not _no_write.match(str(sql)) and not (
+            re.match(r"\s*WITH\b", str(sql), re.I) and not re.search(r"\b(?:INSERT|UPDATE|DELETE|MERGE)\b", str(sql), re.I)):
         _writes.setdefault(id(conn), []).append(effect)
 
 
@@ -581,7 +676,7 @@ def p_django_db(m):
         def wrapper(self, sql, *a, _orig=orig, _many=many, **k):
             try:
                 _django_pg(self)
-                effect = _sql(sql, a[0] if a else k.get("params", k.get("param_list")), _many)
+                a, k, effect = _sql_call(sql, a, k, ("params", "param_list"), _many)
                 spans, _spans.seen = getattr(_spans, "seen", None), []
                 if spans and effect is not None:
                     effect["spans"] = spans
@@ -677,14 +772,15 @@ def _raw_sync(owner, name, many, pin=None):
     """Record a driver's own execute, unless an ORM that is recorded already called it."""
     orig = getattr(owner, name)
 
+    @_unseen
     def wrapper(self, sql, *a, **k):
         if _raw() and not getattr(_busy, "on", False):
             try:
                 if pin:
                     pin(self)
                 text = sql if isinstance(sql, str) else getattr(sql, "as_string", lambda c: repr(sql))(self)
-                _track(self.connection, _sql(
-                    text, a[0] if a else k.get("params", k.get("params_seq", k.get("vars", k.get("vars_list")))), many), text)
+                a, k, effect = _sql_call(text, a, k, ("params", "params_seq", "vars", "vars_list"), many)
+                _track(self.connection, effect, text)
             except Exception:
                 pass
         return orig(self, sql, *a, **k)
@@ -714,7 +810,8 @@ def p_psycopg(m):
                         conn = self.connection
                         await _pin_sequences_async(lambda s: conn.execute(s), conn.info.dbname)
                         text = sql if isinstance(sql, str) else sql.as_string(conn)
-                        _track(conn, _sql(text, a[0] if a else k.get("params", k.get("params_seq")), _many), text)
+                        a, k, effect = _sql_call(text, a, k, ("params", "params_seq"), _many)
+                        _track(conn, effect, text)
                     except Exception:
                         pass
                 return await _orig(self, sql, *a, **k)
@@ -784,8 +881,11 @@ def p_asyncpg(m):
                 try:
                     db = self._params.database if hasattr(self, "_params") else "asyncpg"
                     await _pin_sequences_async(lambda s: _execute(self, s), db)
-                    params = a[0] if _many and a else list(a)
-                    _track(self, _sql(sql, params, _many), sql)
+                    if _many:
+                        a, k, effect = _sql_call(sql, a, k, ("args",), True)
+                    else:
+                        effect = _sql(sql, list(a))
+                    _track(self, effect, sql)
                 except Exception:
                     pass
             return await _orig(self, sql, *a, **k)
@@ -802,16 +902,37 @@ def p_sqlite3(m):
     _raw_sync(Cursor, "execute", False)
     _raw_sync(Cursor, "executemany", True)
 
+    def executescript(self, script, /):
+        try:
+            if _raw():
+                _committed(self.connection)     # sqlite3 commits before it runs a script
+                text = ""
+                for piece in script.split(";")[:1000]:
+                    text += piece + ";"
+                    if m.complete_statement(text) and text.strip(" \n\t;"):
+                        _track(self.connection, _sql(text.strip().rstrip(";"), ()), text)
+                        text = ""
+        except Exception:
+            pass
+        return m.Cursor.executescript(self, script)
+
+    Cursor.executescript = executescript
+
     class Connection(m.Connection):
         def cursor(self, factory=None, *a, **k):
             return super().cursor(factory or Cursor, *a, **k)
 
         # As sqlite3 does in C, where the cursor() above is not looked up.
-        def execute(self, sql, parameters=(), /):
-            return self.cursor().execute(sql, parameters)
+        @_unseen
+        def execute(self, *a):
+            return self.cursor().execute(*a)
 
-        def executemany(self, sql, parameters, /):
-            return self.cursor().executemany(sql, parameters)
+        @_unseen
+        def executemany(self, *a):
+            return self.cursor().executemany(*a)
+
+        def executescript(self, *a):
+            return self.cursor().executescript(*a)
 
         def commit(self):
             super().commit()
@@ -842,10 +963,9 @@ def p_sqlite3(m):
 
 
 # Response headers that change what a browser or client does. Others (date, length, etag) are left out.
-HEADERS = ("www-authenticate", "access-control-allow-origin", "access-control-allow-credentials",
-           "access-control-allow-methods", "access-control-allow-headers", "content-security-policy",
-           "strict-transport-security", "x-frame-options", "x-content-type-options", "referrer-policy",
-           "cache-control", "content-disposition")
+# Headers that say nothing of their own: recorded apart, derived from the body or its size, or a measure of time.
+DULL_HEADERS = {"content-type", "location", "set-cookie", "content-length", "transfer-encoding", "connection", "date", "server",
+                "etag", "last-modified", "age", "vary", "content-encoding", "server-timing", "x-runtime", "x-process-time", "x-response-time"}
 
 
 def _pairs(headers):
@@ -880,7 +1000,7 @@ def _creds(headers, cookies=None):
 def _response(method, path, status, headers, body, cookies=(), credentials=None):
     pairs = _pairs(headers)
     h = dict(pairs)
-    picked = {k: h[k] for k in HEADERS if k in h}
+    picked = {k: ", ".join(v for n, v in pairs if n == k) for k in h if k not in DULL_HEADERS}
     jar = dict(_cookie(v) for k, v in pairs if k == "set-cookie")
     jar.update(_cookie(c) for c in cookies)
     if jar:
@@ -1018,6 +1138,148 @@ def p_http_client(m):
     _wrap(m.HTTPConnection, "getresponse", after=after, failed=failed)
 
 
+def _ours(frame):
+    """Whether a call comes from the project's own code: not a library's, nor the tests'."""
+    f = frame.f_code.co_filename
+    root = os.path.normpath(os.environ.get("PENTIMENTI_ROOT", CWD)) + os.sep
+    if not f.startswith(root) or "site-packages" in f:
+        return False
+    parts = f[len(root):].split(os.sep)
+    return not (parts[-1].startswith(("test_", "conftest")) or parts[-1].endswith("_test.py") or {"tests", "test"} & set(parts))
+
+
+def _address(a):
+    if isinstance(a, (bytes, bytearray)):
+        a = os.fsdecode(bytes(a))
+    if isinstance(a, str):
+        return a.replace(CWD, ".")
+    # the port of a server on this machine is often picked by the system
+    return str(a[0]) if a[0] in ("127.0.0.1", "::1", "localhost") else f"{a[0]}:{a[1]}"
+
+
+class _Sent:
+    """What the app's own code sends on one connection during one scenario: a single effect, however it is cut."""
+    limit = 1 << 20
+
+    def __init__(self, scenario, address):
+        self.scenario, self.data = scenario, bytearray()
+        self.effect = emit("socket", f"connect {_address(address)}")
+        scenario.setdefault("late", []).append(self.settle)
+
+    def add(self, data):
+        if len(self.data) < self.limit:
+            self.data += bytes(data)
+
+    def settle(self):
+        if self.data and self.effect is not None:
+            self.effect["sent"] = _plain(bytes(self.data))
+
+
+def p_socket(m):
+    """Sockets the app opens itself. Those of an HTTP client, a database driver or a mail library belong to calls
+    recorded on their own, so only a call made from the project's code counts."""
+    import weakref
+    open_ = weakref.WeakKeyDictionary()
+
+    def note(sock, address, data=None):
+        """The record of a connection in the running scenario, started if need be."""
+        if _current is None or getattr(_busy, "on", False):
+            return
+        got = open_.get(sock)
+        if got is None or got.scenario is not _current:
+            if address is None:
+                address = got and got.address
+            if address is None:
+                return
+            got = open_[sock] = _Sent(_current, address)
+            got.address = address
+        if data is not None:
+            got.add(data)
+
+    def wrap(name, take):
+        orig = getattr(m.socket, name)
+
+        def wrapper(self, *a, **k):
+            try:
+                if _current is not None and _ours(sys._getframe(1)):
+                    take(self, *a)
+            except Exception:
+                pass
+            return orig(self, *a, **k)
+
+        wrapper.__name__, wrapper.__wrapped__ = name, orig
+        setattr(m.socket, name, wrapper)
+
+    wrap("connect", lambda s, address: note(s, address))
+    wrap("connect_ex", lambda s, address: note(s, address))
+    wrap("sendall", lambda s, data, *flags: note(s, None, data))
+    wrap("send", lambda s, data, *flags: note(s, None, data))
+    wrap("sendto", lambda s, data, *rest: note(s, rest[-1], data))
+    create = m.create_connection
+
+    def create_connection(address, *a, **k):
+        s = create(address, *a, **k)
+        try:
+            if _ours(sys._getframe(1)):
+                note(s, address)
+        except Exception:
+            pass
+        return s
+
+    create_connection.__wrapped__ = create
+    m.create_connection = create_connection
+
+
+def p_asyncio_streams(m):
+    """asyncio.open_connection, called by the app itself."""
+    connect = m.open_connection
+    write, writelines = m.StreamWriter.write, m.StreamWriter.writelines
+
+    async def _open(address, a, k, ours):
+        reader, writer = await connect(*a, **k)
+        if ours and _current is not None:
+            try:
+                writer._pentimenti_to = address
+                writer._pentimenti = _Sent(_current, address)
+            except Exception:
+                pass
+        return reader, writer
+
+    def open_connection(host=None, port=None, **k):
+        ours = False
+        try:
+            ours = _current is not None and host is not None and _ours(sys._getframe(1))
+        except Exception:
+            pass
+        return _open((host, port), (host, port), k, ours)
+
+    def note(self, data):
+        try:
+            to = getattr(self, "_pentimenti_to", None)
+            if to is not None and _current is not None:
+                if self._pentimenti.scenario is not _current:
+                    self._pentimenti = _Sent(_current, to)
+                self._pentimenti.add(data)
+        except Exception:
+            pass
+
+    def _write(self, data):
+        note(self, data)
+        return write(self, data)
+
+    def _writelines(self, data):
+        data = list(data)
+        note(self, b"".join(data))
+        return writelines(self, data)
+
+    open_connection.__wrapped__ = connect
+    m.open_connection = open_connection
+    m.StreamWriter.write, m.StreamWriter.writelines = _write, _writelines
+    a = sys.modules.get("asyncio")
+    if a is not None and getattr(a, "open_connection", None) is connect:
+        a.open_connection = open_connection
+
+
 def p_aiohttp(m):
     from urllib.parse import urlencode, urlsplit
     _items = lambda h: h.items() if hasattr(h, "items") else h
@@ -1099,7 +1361,7 @@ def p_pycurl(m):
 def _smtp_email(frm, to, msg):
     """What smtplib sends, read as an email: recipients, subject, text, HTML and attachments."""
     text = msg.decode("utf8", "replace") if isinstance(msg, bytes) else str(msg)
-    out = {"subject": None, "to": [to] if isinstance(to, str) else list(to), "sender": frm, "body": text}
+    out = {"subject": None, "to": [to] if isinstance(to, str) else list(to) if hasattr(to, "__len__") else [repr(to)], "sender": frm, "body": text}
     head = text.split("\n", 1)[0]
     if ":" not in head or " " in head.split(":", 1)[0]:
         return out                      # no headers: the text is the body
@@ -1124,6 +1386,181 @@ def _smtp_email(frm, to, msg):
 def p_smtplib(m):
     _wrap(m.SMTP, "sendmail", before=lambda self, frm, to, msg, *a, **k: emit(
         "email", "email", **_smtp_email(frm, to, msg)))
+
+
+def p_django_sessions(m):
+    """What a request leaves in the session: the cookie or the row that carries it is signed or random."""
+    orig = m.SessionMiddleware.process_response
+
+    def process_response(self, request, response):
+        try:
+            changed = request.session.modified
+        except Exception:
+            changed = False
+        out = orig(self, request, response)
+        if changed:
+            try:
+                emit("session", f"{request.method} {request.path}", data=dict(request.session._session))
+            except Exception:
+                pass
+        return out
+
+    process_response.__wrapped__ = orig
+    m.SessionMiddleware.process_response = process_response
+
+
+def p_flask_sessions(m):
+    def before(self, app, session, response):
+        if session.modified:
+            from flask import request
+            emit("session", f"{request.method} {request.path}", data=dict(session))
+
+    _wrap(m.SecureCookieSessionInterface, "save_session", before=before)
+
+
+def p_starlette_sessions(m):
+    orig = m.SessionMiddleware.__call__
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await orig(self, scope, receive, send)
+        finally:
+            try:
+                if scope.get("session"):
+                    emit("session", f"{scope.get('method', 'WS')} {scope['path']}", data=dict(scope["session"]))
+            except Exception:
+                pass
+
+    __call__.__wrapped__ = orig
+    m.SessionMiddleware.__call__ = __call__
+
+
+# ------------------------------------------------------------ queues, stores, cloud services, logs
+_REDIS_READS = set("""GET MGET EXISTS TTL PTTL TYPE KEYS SCAN PING ECHO INFO TIME DBSIZE HELLO AUTH SELECT CLIENT CONFIG COMMAND
+HGET HMGET HGETALL HEXISTS HKEYS HVALS HLEN HSCAN LRANGE LLEN LINDEX SMEMBERS SISMEMBER SMISMEMBER SCARD SSCAN SRANDMEMBER ZRANGE
+ZREVRANGE ZRANGEBYSCORE ZREVRANGEBYSCORE ZSCORE ZMSCORE ZCARD ZCOUNT ZRANK ZREVRANK ZSCAN STRLEN GETRANGE GETBIT BITCOUNT OBJECT
+MEMORY WATCH UNWATCH SUBSCRIBE UNSUBSCRIBE PSUBSCRIBE PUNSUBSCRIBE XRANGE XREAD XLEN XINFO XPENDING SCRIPT""".split())
+
+
+def p_redis(m):
+    def note(args):
+        words = str(args[0]).upper().split() if args else [""]
+        if words[0] not in _REDIS_READS:
+            rest = [*words[1:], *args[1:]]
+            text = lambda v: v.decode("utf8", "replace") if isinstance(v, bytes) else str(v)
+            emit("redis", " ".join([words[0], *map(text, rest[:1])]), args=[v if isinstance(v, bytes) else str(v) for v in rest[1:]])
+
+    _wrap(m.Redis, "execute_command", before=lambda self, *a, **k: note(a))
+    _wrap(m.Pipeline, "execute", before=lambda self, *a, **k: [note(c[0]) for c in self.command_stack])
+
+
+def p_celery(m):
+    def before(self, args=None, kwargs=None, *a, **options):
+        kept = {k: options[k] for k in ("countdown", "eta", "expires", "queue", "priority", "routing_key") if options.get(k) is not None}
+        emit("task", self.name, args=[repr(x) for x in args or ()], kwargs={k: repr(v) for k, v in (kwargs or {}).items()}, **kept)
+
+    _wrap(m.Task, "apply_async", before=before)
+
+
+def p_celery_app(m):
+    def before(self, name, args=None, kwargs=None, *a, **options):
+        f = sys._getframe(2)
+        if not f.f_code.co_filename.replace(os.sep, "/").endswith("celery/app/task.py"):       # apply_async is recorded already
+            emit("task", str(name), args=[repr(x) for x in args or ()], kwargs={k: repr(v) for k, v in (kwargs or {}).items()})
+
+    _wrap(m.Celery, "send_task", before=before)
+
+
+def p_botocore(m):
+    def body(v):
+        import io
+        return v.getvalue() if isinstance(v, io.BytesIO) else v
+
+    def before(self, operation, params):
+        emit("aws", f"{self.meta.service_model.service_name} {operation}", **{f"{k}": body(v) for k, v in dict(params).items()})
+
+    _wrap(m.BaseClient, "_make_api_call", before=before)
+
+
+def p_urllib3(m):
+    """urllib3 used directly, or under a client library of its own. Under requests and botocore the call is recorded there."""
+    orig = m.HTTPConnectionPool.urlopen
+
+    def urlopen(self, method, url, body=None, headers=None, *a, **k):
+        ours = False
+        try:
+            f = sys._getframe(1).f_code.co_filename.replace(os.sep, "/")
+            ours = _current is not None and not f.endswith(("requests/adapters.py", "botocore/httpsession.py", "urllib3/connectionpool.py"))
+        except Exception:
+            pass
+        if not ours:
+            return orig(self, method, url, body, headers, *a, **k)
+
+        def note(status):
+            try:
+                from urllib.parse import urlsplit
+                u = urlsplit(url)
+                emit("http", f"{method} {self.host}{u.path or '/'}", query=u.query, status=status, body=body, headers=_sent(headers or {}))
+            except Exception:
+                pass
+        try:
+            r = orig(self, method, url, body, headers, *a, **k)
+        except Exception as exc:
+            note(_raised(exc))
+            raise
+        note(r.status)
+        return r
+
+    urlopen.__wrapped__ = orig
+    m.HTTPConnectionPool.urlopen = urlopen
+
+
+def p_click(m):
+    """A command line program run by Click's test runner, or Typer's: its output and exit code are its response.
+    Typer's runner was a subclass of Click's, which records the call; since Typer has its own copy of Click it is not."""
+    if any(c.__module__ == "click.testing" for c in m.CliRunner.__mro__[1:]):
+        return
+
+    def after(r, self, cli, args=None, *a, **k):
+        words = args.split() if isinstance(args, str) else [str(x) for x in args or ()]
+        if not hasattr(cli, "name") and hasattr(m, "_get_command"):
+            cli = m._get_command(cli)       # a Typer app: the command made from it has the name
+        emit("cli", " ".join([getattr(cli, "name", None) or "command", *words[:1]]), args=words[1:], exit=r.exit_code, output=r.output)
+
+    _wrap(m.CliRunner, "invoke", after=after)
+
+
+_took = re.compile(r"\b\d+\.\d+(?= ?(?:s|sec|secs|seconds|ms|us|µs)\b)|\b\d+(?= ?(?:ms|us|µs)\b)")
+
+
+def p_logging(m):
+    """What the app itself logs, at the levels that are on. A library's messages follow from what is recorded already."""
+    orig = m.Logger._log
+    here = m.__file__
+
+    def _log(self, level, msg, args, exc_info=None, *a, **k):
+        try:
+            if _current is not None and not getattr(_busy, "on", False):
+                f = sys._getframe(1)
+                while f is not None and f.f_code.co_filename == here:
+                    f = f.f_back
+                if f is not None and _ours(f):
+                    one = args[0] if len(args) == 1 and isinstance(args[0], dict) and args[0] else args
+                    try:
+                        text = str(msg) % one if args else str(msg)
+                    except Exception:
+                        text = f"{msg} {args!r}"
+                    exc = sys.exc_info()[0] if exc_info is True else type(exc_info) if isinstance(exc_info, BaseException) else None
+                    emit("log", f"{m.getLevelName(level).lower()} {self.name}", message=_took.sub("<n>", text),
+                         **({"exception": exc.__name__} if exc else {}))
+        except Exception:
+            pass
+        return orig(self, level, msg, args, exc_info, *a, **k)
+
+    # logging finds the caller by skipping the frames of its own file: this one must pass for one of them
+    _log.__wrapped__ = orig
+    _log.__code__ = _log.__code__.replace(co_filename=orig.__code__.co_filename)
+    m.Logger._log = _log
 
 
 class _Tee:
@@ -1300,6 +1737,17 @@ def p_unittest(m):
     m.TestCase.run = run
 
 
+def p_unittest_suite(m):
+    """What a class or a module prepares for its tests draws the same random numbers whichever test ran before it."""
+    def before(self, test, result):
+        c = type(test)
+        if _current is None and getattr(result, "_previousTestClass", None) is not c:
+            _seed(f"class {c.__module__}.{c.__qualname__}")
+
+    _wrap(m.TestSuite, "_handleModuleFixture", before=before)
+    _wrap(m.TestSuite, "_handleClassSetUp", before=before)
+
+
 PROBES = {
     "django.db.backends.utils": p_django_db,
     "django.db.backends.base.base": p_django_transactions,
@@ -1313,16 +1761,32 @@ PROBES = {
     "requests.sessions": p_requests,
     "smtplib": p_smtplib,
     "http.client": p_http_client,
+    "socket": p_socket,
+    "logging": p_logging,
+    "django.contrib.sessions.middleware": p_django_sessions,
+    "flask.sessions": p_flask_sessions,
+    "starlette.middleware.sessions": p_starlette_sessions,
+    "redis.client": p_redis,
+    "redis.asyncio.client": p_redis,
+    "click.testing": p_click,
+    "typer.testing": p_click,
+    "celery.app.task": p_celery,
+    "celery.app.base": p_celery_app,
+    "botocore.client": p_botocore,
+    "urllib3.connectionpool": p_urllib3,
+    "asyncio.streams": p_asyncio_streams,
     "aiohttp.client": p_aiohttp,
     "pycurl": p_pycurl,
     "werkzeug.test": p_werkzeug,
     "unittest.mock": p_mock,
     "starlette.testclient": p_starlette_ws,
     "unittest.case": p_unittest,
+    "unittest.suite": p_unittest_suite,
     "psycopg": p_psycopg,
     "psycopg2": p_psycopg2,
     "asyncpg.connection": p_asyncpg,
     "sqlite3": p_sqlite3,
+    "tempfile": p_tempfile,
 }
 
 
@@ -1344,6 +1808,7 @@ class _Hook:
             return spec
         run = spec.loader.exec_module
 
+        @_unseen
         def exec_module(module):
             run(module)
             probe(name, module)
@@ -1388,7 +1853,53 @@ def _env(env):
     return out
 
 
+_read = open
+
+
+_databases = set()      # files sqlite3 has opened
+
+
+class _Written:
+    """What a file written during a scenario holds when the scenario ends, or just before it is moved or removed.
+    Of a file written to at its end, only what was added."""
+    limit = 4 << 20
+
+    def __init__(self, path, effect, appends):
+        self.path, self.effect, self.start = path, effect, 0
+        # A log that the workers of a parallel run share holds what the tests of the others added too
+        self.done = appends and _is_worker()
+        if appends:
+            try:
+                self.start = os.path.getsize(path)
+            except OSError:
+                pass
+
+    def settle(self):
+        if self.done:
+            return
+        self.done = True
+        try:
+            size = os.path.getsize(self.path)
+            if self.path in _databases:
+                # Its bytes hold counters and the order pages were filled in, and take space: the queries say more.
+                self.effect["content"] = "<SQLite database, see the queries>"
+            elif size - self.start > self.limit:
+                self.effect["content"] = f"<{size - self.start} bytes>"
+            elif os.path.isfile(self.path):
+                with _read(self.path, "rb") as f:
+                    f.seek(self.start if self.start <= size else 0)
+                    self.effect["content"] = _plain(f.read())
+        except (OSError, ValueError):
+            pass
+
+
 def _audit(event, args):
+    if event == "sqlite3.connect" and args and isinstance(args[0], (str, bytes)):
+        path = os.fsdecode(args[0])
+        if path.startswith("file:"):
+            path = path[5:].partition("?")[0]
+        if path and path != ":memory:":
+            _databases.add(os.path.abspath(path))
     if _current is None:
         return
     if event == "open":
@@ -1401,13 +1912,34 @@ def _audit(event, args):
         path = os.fsdecode(path)
         if path.startswith(OUT) or any(s in path for s in SKIP):
             return
-        emit("file", "write " + path.replace(CWD, "."))
-    elif event in ("os.remove", "os.rename", "os.mkdir", "os.rmdir", "shutil.rmtree"):
-        if event in ("os.remove", "os.rmdir") and len(args) > 1 and args[-1] is not None:
-            return      # relative to a folder descriptor: a step of shutil.rmtree, which is recorded whole
+        full = os.path.abspath(path)
+        if (isinstance(mode, str) and "x" in mode or isinstance(flags, int) and flags & os.O_EXCL) and os.path.lexists(full):
+            return      # refused: the file is there already
+        appends = "a" in mode if isinstance(mode, str) else bool(flags & os.O_APPEND)
+        effect = emit("file", "write " + path.replace(CWD, "."))
+        notes = _current.setdefault("files", {})
+        if effect is not None and full not in notes:
+            notes[full] = _Written(full, effect, appends)
+            _current.setdefault("late", []).append(notes[full].settle)
+    elif event in ("os.remove", "os.rename", "os.mkdir", "os.rmdir", "shutil.rmtree", "os.chmod", "os.symlink", "os.link"):
+        # relative to a folder descriptor: a step of shutil.rmtree, which is recorded whole
+        fds = {"os.remove": args[1:], "os.rmdir": args[1:], "os.chmod": args[2:]}.get(event, ())
+        if any(fd not in (None, -1) for fd in fds):
+            return
         path = os.fsdecode(args[0]) if isinstance(args[0], (str, bytes)) else "?"
+        if path != "?" and event not in ("os.symlink", "os.link") and os.path.lexists(path) == (event == "os.mkdir"):
+            return      # an attempt that does nothing: a folder that is there already, a file that is not
         if not any(s in path for s in SKIP):
-            emit("file", f"{event.split('.')[1]} {path.replace(CWD, '.')}")
+            if event in ("os.remove", "os.rename"):
+                note = _current.get("files", {}).pop(os.path.abspath(path), None)
+                if note is not None:
+                    note.settle()
+            more = {}
+            if event in ("os.rename", "os.symlink", "os.link") and isinstance(args[1], (str, bytes)):
+                more["to"] = os.fsdecode(args[1])
+            elif event == "os.chmod" and isinstance(args[1], int):
+                more["mode"] = oct(args[1] & 0o7777)
+            emit("file", f"{event.split('.')[1]} {path.replace(CWD, '.')}", **more)
     elif event == "subprocess.Popen":
         argv = args[1] if isinstance(args[1], (list, tuple)) else [args[1]]
         env = args[3] if len(args) > 3 and isinstance(args[3], dict) else None

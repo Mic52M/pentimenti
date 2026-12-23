@@ -2,8 +2,9 @@
 import re
 import textwrap
 
-NAMES = dict(response="Responses", write="Database writes", email="Email", http="Outgoing HTTP", mock="Mocked calls",
-             file="Files", process="Processes")
+NAMES = dict(response="Responses", cli="Command line", write="Database writes", email="Email", http="Outgoing HTTP", mock="Mocked calls",
+             socket="Connections the app opens itself", task="Queued tasks", redis="Redis", aws="AWS calls", session="Sessions",
+             file="Files", process="Processes", log="Logs")
 
 
 def section(e):
@@ -11,7 +12,7 @@ def section(e):
 
 
 def _short(s, n=160):
-    s = re.sub(r"\s*[\r\n\t\f\v]\s*", " ", str(s)).strip()    # one line, but spaces inside a value stay as they are
+    s = re.sub(r"(?<!\s)\s*[\r\n\t\f\v]\s*", " ", str(s)).strip()    # one line, but spaces inside a value stay as they are
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
@@ -358,8 +359,9 @@ def render(r, markdown=False, limit=12):
         unavailable = "unavailable" in u
         total = u["total"]
         seen = total - sum(len(v) for v in u.get("files", {}).values())
-        untracked = u.get("untracked") or []
-        if total or untracked:
+        unread = u.get("unread") or []
+        untracked = [f for f in u.get("untracked") or [] if f not in unread]
+        if total or untracked or unread:
             out.append(h("Not observed"))
         if total and unavailable:
             out.append(f"Not available: {u['unavailable']}.")
@@ -377,7 +379,11 @@ def render(r, markdown=False, limit=12):
             names = ", ".join(untracked[:8]) + (f" and {len(untracked) - 8} more" if len(untracked) > 8 else "")
             out.append(f"No line of {'this changed file' if len(untracked) == 1 else 'these changed files'} sits inside a "
                        f"Python function, so whether {'it' if len(untracked) == 1 else 'they'} ran is not tracked: {names}")
-        if total or untracked:
+        if unread:
+            names = ", ".join(unread[:8]) + (f" and {len(unread) - 8} more" if len(unread) > 8 else "")
+            out.append(f"Whether the changed lines ran is not known here, because the Python that runs pentimenti ({u['python']}) cannot "
+                       f"parse the file: {names}. If the project uses a newer Python, install pentimenti in the project's environment.")
+        if total or untracked or unread:
             out.append("")
     outside = r.get("outside") or {}
     if outside:
@@ -391,6 +397,22 @@ def render(r, markdown=False, limit=12):
     if hosts:
         out.append(f"Note: the status of a call to {', '.join(hosts[:3])} changed. If the call reached the real server, "
                    "it may answer differently on its own (rate limits, outages): check before blaming the code.")
+    once = r.get("once") or {}
+    if once:
+        out.append(f"Note: {_plural(len(once), 'change')} not counted, because a second run of the new version did not show "
+                   f"{'it' if len(once) == 1 else 'them'} again: " + ", ".join(f"{k} ({n})" for k, n in list(once.items())[:5])
+                   + (f" and {len(once) - 5} more" if len(once) > 5 else "") + ".")
+    moved = r.get("moved") or {}
+    if moved:
+        out.append(f"Note: {_plural(sum(moved.values()), 'effect')} not counted, because the same happened on both versions, in a "
+                   "scenario on one and in the scenario next to it on the other, as already between two runs of the old version: "
+                   + ", ".join(f"{k} ({n})" for k, n in list(moved.items())[:5]) + (f" and {len(moved) - 5} more" if len(moved) > 5 else "") + ".")
+    restless = r.get("restless") or {}
+    if restless:
+        most = sorted(restless, key=lambda k: -restless[k])
+        out.append(f"Note: {_plural(len(most), 'database read')} not counted, because between two runs of the old version "
+                   f"{'it' if len(most) == 1 else 'they'} already ran more or fewer times, in as many scenarios: "
+                   + ", ".join(f"{k} ({restless[k]})" for k in most[:5]) + (f" and {len(most) - 5} more" if len(most) > 5 else "") + ".")
     for w in r.get("warnings", []):
         out.append(f"Note: {w}")
     return "\n".join(out).rstrip() + "\n"

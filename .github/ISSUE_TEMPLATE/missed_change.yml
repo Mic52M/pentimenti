@@ -1,0 +1,37 @@
+name: Missed change
+description: The app does something different and pentimenti does not say so
+labels: ["missed change"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the README's [limits](https://github.com/Mic52M/pentimenti#limits) and the "Not observed" section of the report first: a line no test runs cannot be seen.
+  - type: textarea
+    id: change
+    attributes:
+      label: The change in the code
+      description: The smallest diff that shows it, with a test that reaches it. A repository to clone is even better.
+      render: diff
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What pentimenti should have reported
+      description: For example, "the email now goes to another address".
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: What it reported
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Setup
+      description: pentimenti version, Python version, system, framework, database, and the test command
+    validations:
+      required: true

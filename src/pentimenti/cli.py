@@ -58,7 +58,10 @@ class Versions:
             raise Stop("another pentimenti is running on this repository: two runs at once would share its files")
         git("worktree", "remove", "--force", "--force", os.path.join(self.tmp, "tree"), cwd=root, check=False)
         shutil.rmtree(self.tmp, ignore_errors=True)     # left by a run that was killed
-        os.makedirs(self.tmp)
+        try:
+            os.mkdir(self.tmp, 0o700)       # it holds the project, --copy .env included, and what its tests exchange
+        except FileExistsError:
+            raise Stop(f"{self.tmp} is left from another run and cannot be removed: remove it and try again")
         self.tree = os.path.join(self.tmp, "tree")
 
     def files(self, rev):
@@ -124,9 +127,8 @@ class Versions:
 def recorder_version():
     """What the runs depend on in pentimenti itself: a base run kept from another version is not reused."""
     h = hashlib.sha1(__version__.encode())
-    for f in sorted(os.listdir(INJECT)):
-        if f.endswith(".py"):
-            h.update(open(os.path.join(INJECT, f), "rb").read())
+    for f in [os.path.abspath(__file__)] + [os.path.join(INJECT, f) for f in sorted(os.listdir(INJECT)) if f.endswith(".py")]:
+        h.update(open(f, "rb").read())
     return h.hexdigest()
 
 
@@ -302,7 +304,7 @@ def watched_statements(src, tree, wanted):
 
 
 def changed_lines(v, base, head):
-    """Changed lines of head that sit inside a function and start a statement."""
+    """Changed lines of head that sit inside a function and start a statement, and the files that do not parse."""
     args = ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", base] + ([head] if head else [])
     out, cur = {}, None
     for l in git(*args, "--", "*.py", cwd=v.root).decode(errors="replace").splitlines():
@@ -317,17 +319,20 @@ def changed_lines(v, base, head):
         for f in v.files(None):
             if f.endswith(".py") and f not in tracked and not TEST.search(f) and f not in v.scenarios:
                 out[f] = set(range(1, 100_000))
-    result = {}
+    result, unread = {}, []
     for f, wanted in out.items():
         try:
             src = open(os.path.join(v.root, f)).read() if head is None else git("show", f"{head}:{f}", cwd=v.root).decode()
             tree = ast.parse(src)
-        except (Stop, OSError, SyntaxError, UnicodeDecodeError):
+        except SyntaxError:
+            unread.append(f)
+            continue
+        except (Stop, OSError, UnicodeDecodeError):
             continue
         keep = watched_statements(src, tree, wanted)
         if keep:
             result[f] = sorted(keep)
-    return result
+    return result, unread
 
 
 def detect(root, cwd):
@@ -340,11 +345,44 @@ def detect(root, cwd):
     return [sys.executable, "-m", "pytest", "-q"]
 
 
+_TOOLS = re.compile(r"(^|/)(\.?venv|env|node_modules|__pycache__|\.tox|\.nox|\.git|\.idea|\.vscode|build|dist|htmlcov|\.coverage[^/]*|"
+                    r"\.DS_Store|[^/]*\.egg-info|\.[a-z_]+_cache|[^/]*\.(?:pyc|log))/?$")
+
+
+def _first_steps(v, cmd, code, log):
+    """What to do when no test ran, for the reasons a first run meets most often."""
+    m = re.search(r"No module named '?(pytest|django)\b", log)
+    if m:
+        return (f"\n{m[1]} is not installed for {cmd[0]}, the Python that runs pentimenti. Install pentimenti in the project's own "
+                "environment, or give the command that runs your tests: pentimenti -- .venv/bin/python -m pytest")
+    if code == 5 and any("pytest" in c for c in cmd):       # pytest found no tests
+        new = [f for f in lines(git("ls-files", "-z", "--others", "--exclude-standard", cwd=v.root, check=False))
+               if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f)]
+        if new and v.tests == "base":
+            return (f"\nThe old version has no tests. Run the ones not committed yet on both versions: pentimenti -s {new[0]}")
+        return ("\npytest found no tests. Give a file that uses the code you changed: pentimenti -s FILE\n"
+                "or the command that runs your tests: pentimenti -- python -m pytest FOLDER")
+    return ""
+
+
+def _left_out(v):
+    """The ignored files of the project that the copy lacks: often what a command that cannot start is missing."""
+    found = lines(git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", cwd=v.root, check=False))
+    found = [f for f in found if not _TOOLS.search(f) and f.rstrip("/") not in map(os.path.normpath, v.copy)]
+    if not found:
+        return ""
+    return ("\nThe tests run in a copy of the repository, which leaves out what git ignores. Here that is: "
+            + ", ".join(found[:8]) + (f" and {len(found) - 8} more" if len(found) > 8 else "")
+            + ".\nIf the tests need one of them, add for example: --copy " + found[0].rstrip("/"))
+
+
 def run(v, cwd, cmd, out, seed, clock, watch, timeout, verbose, extra=None, allow_empty=False):
     os.makedirs(out)
     where = os.path.join(v.tree, cwd)
     path = [INJECT, where] + [p for p in (os.path.join(where, "src"),) if os.path.isdir(p)]
-    env = {**os.environ, "PENTIMENTI_OUT": out, "PENTIMENTI_SEED": seed, "PENTIMENTI_CLOCK": str(clock), "PYTHONHASHSEED": "0",
+    # Run from inside a test, the tests observed are not themselves in one of its workers
+    outer = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_XDIST_", "PYTEST_CURRENT_TEST"))}
+    env = {**outer, "PENTIMENTI_OUT": out, "PENTIMENTI_SEED": seed, "PENTIMENTI_CLOCK": str(clock), "PYTHONHASHSEED": "0",
            "PYTHONDONTWRITEBYTECODE": "1",
            "PYTHONPATH": os.pathsep.join(path + [p for p in [os.environ.get("PYTHONPATH")] if p]),
            "PYTEST_PLUGINS": ",".join(p for p in [os.environ.get("PYTEST_PLUGINS"), "pentimenti_pytest"] if p)}
@@ -374,7 +412,8 @@ def run(v, cwd, cmd, out, seed, clock, watch, timeout, verbose, extra=None, allo
         hits = why[0] if why else "the head run saved no record of which lines ran"
     if not data and not allow_empty:
         tail = "" if verbose else open(log, errors="replace").read()[-1500:]
-        raise Stop(f"no test ran (exit code {r.returncode}). Output:\n{tail}")
+        raise Stop(f"no test ran (exit code {r.returncode}). Output:\n{tail}"
+                   + (_first_steps(v, cmd, r.returncode, tail) or _left_out(v)))
     meta = {"env": next((open(p, errors="replace").read() for p in sorted(glob.glob(os.path.join(out, "*.env")))), None),
             "map": merge_maps(glob.glob(os.path.join(out, "*.map"))),
             "nomap": next((open(p, errors="replace").read() for p in glob.glob(os.path.join(out, "*.nomap"))), None),
@@ -402,6 +441,15 @@ def merge_maps(paths):
     return {"names": names, "scenarios": {s: sorted(u) for s, u in scenarios.items()}, "outside": sorted(outside)}
 
 
+def _keep(folder, runs):
+    """One file per run, with a scenario on each line, for this user only."""
+    os.makedirs(folder, 0o700)
+    for n, scenarios in enumerate(runs):
+        os.mkdir(os.path.join(folder, f"run{n}"))
+        with open(os.path.join(folder, f"run{n}", "all.jsonl"), "w", encoding="utf8") as f:
+            f.writelines(json.dumps({"scenario": k, **d}, ensure_ascii=False) + "\n" for k, d in scenarios.items())
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd = []
@@ -424,9 +472,13 @@ def main(argv=None):
     p.add_argument("--fail-on-change", action="store_true", help="exit with 1 when behaviour changed")
     p.add_argument("--fail-on-risk", action="store_true",
                    help="exit with 1 when the report lists a risk (a route open without credentials, a new host, ...)")
+    p.add_argument("--confirm", action="store_true",
+                   help="when something changed, run head once more and count only the changes that show again")
     p.add_argument("--all-tests", action="store_true",
                    help="run every test, not only those that reach the functions the change edits")
     p.add_argument("--no-cache", action="store_true", help="run base again even if an earlier run of it was kept")
+    p.add_argument("--keep-recordings", metavar="FOLDER",
+                   help="save what the runs recorded in a new folder; it holds what the tests send and receive")
     p.add_argument("--fresh-db", action="append", default=[], metavar="URL",
                    help="PostgreSQL database the tests use, emptied before each run (postgresql://user:password@host/name). "
                         "pentimenti creates it, and refuses one it did not create; repeatable")
@@ -437,16 +489,26 @@ def main(argv=None):
     say = lambda s: print(s, file=sys.stderr, flush=True)
     try:
         here = os.getcwd()
-        root = git("rev-parse", "--show-toplevel").decode().strip()
+        root = git("rev-parse", "--show-toplevel", check=False).decode().strip()
+        if not root:
+            raise Stop("this folder is not in a git repository. pentimenti compares two versions of a project kept in git: "
+                       "run it from inside one")
         rel = lambda f: os.path.relpath(os.path.realpath(f), os.path.realpath(root))
         cwd = rel(os.path.join(here, o.cwd))
         for f in o.scenario + o.copy:
             if not os.path.exists(f):
                 raise Stop(f"{f} does not exist")
+        if o.keep_recordings and os.path.lexists(o.keep_recordings):
+            raise Stop(f"{o.keep_recordings} already exists: name a new folder for the recordings")
         resolve = lambda r: git("rev-parse", "--verify", "--quiet", r + "^{commit}", check=False).decode().strip()
         base, head = resolve(o.base), resolve(o.head) if o.head else None
         if not base or (o.head and not head):
+            if not resolve("HEAD"):
+                raise Stop("this repository has no commits yet, so there is no old version to compare with")
             raise Stop(f"unknown version: {o.head if base else o.base}")
+        if not head and not o.scenario and not git("status", "--porcelain", cwd=root) and base == resolve("HEAD"):
+            say("Note: there are no uncommitted changes, so the two versions are the same. "
+                "To see what a branch changes, name the version it started from: pentimenti main")
         scen = [rel(f) for f in o.scenario]
         v = Versions(root, base, head, o.tests or ("head" if scen else "base"), scen, [rel(f) for f in o.copy])
         cmd = cmd or detect(root, cwd)
@@ -456,7 +518,7 @@ def main(argv=None):
         for f in scen:
             f = os.path.relpath(f, cwd)
             cmd.append(f[:-3].replace(os.sep, ".") if django else f)
-        watch = changed_lines(v, base, head)
+        watch, unread = changed_lines(v, base, head)
         wfile = os.path.join(v.tmp, "watch.json")
         json.dump(watch, open(wfile, "w"))
         clock = int(time.time()) // 86400 * 86400 + 36000     # today, 10:00 UTC
@@ -469,7 +531,9 @@ def main(argv=None):
             for url in o.fresh_db:
                 freshdb.empty(url)
             try:
-                return run(v, cwd, list(cmd), os.path.join(v.tmp, f"run{n}"), seed, clock, w, o.timeout, o.verbose,
+                # The second base run starts ten seconds later, so that what depends on the clock shows that it does.
+                # One second would not do: a test a second faster gives the same second, and the value looks fixed.
+                return run(v, cwd, list(cmd), os.path.join(v.tmp, f"run{n}"), seed, clock + 10 * (seed == "2"), w, o.timeout, o.verbose,
                            extra, allow_empty=bool(extra and "PENTIMENTI_SKIP" in extra))
             except Stop as e:
                 new = [a for a in cmd[1:] if rev == base and v.tests == "base" and only_on_head(root, cwd, a, base, head)]
@@ -538,7 +602,12 @@ def main(argv=None):
         if kept and got[2][3]["env"] != kept["env"]:
             say("the installed packages differ from those of the kept base runs: running base again")
             reused, got = None, base_runs() + [got[2]]
+        if o.keep_recordings:
+            _keep(os.path.join(here, o.keep_recordings), [g[0] for g in got[:3]])
         r = compare(got[0][0], got[1][0], got[2][0])
+        if o.confirm and r["edits"]:
+            twice = go("[confirm] running head again, to set aside what does not repeat", head, "1", None, extra, n=3)
+            r = compare(got[0][0], got[1][0], got[2][0], twice[0])
         r["selection"], r["reused"] = selection, reused
         r["autovacuum"] = got[2][3].get("autovacuum", False)
         r["base"] = base[:9]
@@ -552,6 +621,9 @@ def main(argv=None):
             seen = set(hits or ())
             missed = {f: [n for n in ns if (f, n) not in seen] for f, ns in watch.items()}
             r["unseen"] = dict(total=total, files={f: n for f, n in missed.items() if n}, untracked=untracked)
+        if unread:
+            r["unseen"]["unread"] = unread
+            r["unseen"]["python"] = "%d.%d" % sys.version_info[:2]
         r["warnings"] = []
         if not any("time_machine" in g for g in [subprocess.run(
                 [cmd[0] if "python" in os.path.basename(cmd[0]) else sys.executable, "-c", "import time_machine; print('time_machine')"],
@@ -580,9 +652,11 @@ def main(argv=None):
             r["weak_tests"] = weak_tests(got[0][0], got[2][0], added)
         bad = r["failing_base"] = sum(not d["ok"] for k, d in got[0][0].items() if k not in r.get("uncollected", {}))
         head_runs = got[-1][0]
-        both = sum(not d["ok"] and not head_runs.get(k, {}).get("ok", True) for k, d in got[0][0].items())
+        both = r["failing_both"] = [k for k, d in got[0][0].items() if not d["ok"] and not head_runs.get(k, {}).get("ok", True)]
         if both:
-            r["warnings"].append(f"{both} scenario(s) fail on both versions: they are compared only up to where they fail.")
+            r["warnings"].append(f"{len(both)} scenario(s) fail on both versions: they are compared only up to where they fail. "
+                                 f"{', '.join(both[:3])}{f' and {len(both) - 3} more (--json names them all)' if len(both) > 3 else ''}. "
+                                 "If they pass without pentimenti, it is pentimenti that breaks them: please report it.")
         print(render(r, o.markdown, o.limit), end="")
         if o.json:
             with open(os.path.join(here, o.json), "w", encoding="utf8") as f:

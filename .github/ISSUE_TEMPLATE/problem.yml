@@ -1,0 +1,26 @@
+name: It does not run, or it breaks my tests
+description: An error, a run that never ends, or tests that fail only under pentimenti
+labels: ["bug"]
+body:
+  - type: textarea
+    id: command
+    attributes:
+      label: The command and its output
+      description: With `--verbose`, so that the output of the tests is included. Remove anything private.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: bare
+    attributes:
+      label: Do the same tests pass without pentimenti?
+      options: ["Yes", "No", "Not tried"]
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Setup
+      description: pentimenti version, Python version, system, framework, database, and the test command
+    validations:
+      required: true

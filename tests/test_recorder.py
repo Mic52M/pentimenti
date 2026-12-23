@@ -30,7 +30,7 @@ def test_a_zip_is_recorded_by_its_content_not_its_bytes():
 
 
 def test_other_binary_data_is_recorded_by_size():
-    assert rec._plain(bytes([0xFF, 0xD8, 0xFF, 0x00]) * 10) == "<40 bytes of binary data>"
+    assert rec._plain(bytes([0xFF, 0xD8, 0xFF, 0x00]) * 10) == "<40 bytes of binary data, sha1 9c4f1d74>"
 
 
 def test_text_bytes_are_still_text():
@@ -138,6 +138,8 @@ def test_the_steps_inside_rmtree_are_not_recorded_one_by_one(monkeypatch, tmp_pa
     got = []
     monkeypatch.setattr(rec, "emit", lambda kind, ident, **f: got.append(ident))
     monkeypatch.setattr(rec, "_current", {"effects": []})
+    (tmp_path / "d").mkdir()
+    (tmp_path / "x.txt").write_text("x")
     rec._audit("shutil.rmtree", (str(tmp_path / "d"), None))
     rec._audit("os.rmdir", ("images", 7))
     rec._audit("os.remove", ("a.png", 7))
@@ -413,3 +415,43 @@ def test_a_streamed_response_is_recorded_as_far_as_the_test_reads_it(tmp_path):
     edits = {e["title"]: e for e in data["edits"]}
     assert set(edits) == {"GET /endless: body", "GET /export: body"}, r.stdout
     assert "new event;new event;" in json.dumps(edits["GET /endless: body"]), edits
+
+
+def test_a_log_shared_by_parallel_workers_is_not_one_test_s(tmp_path, monkeypatch):
+    """CTFd's workers add to the same log files: 94 of its 760 tests changed with the code left as it was."""
+    log = tmp_path / "app.log"
+    log.write_text("before\n")
+
+    def written(appends):
+        effect = {}
+        note = rec._Written(str(log), effect, appends)
+        log.write_text(log.read_text() + "mine\nof another worker\n")
+        note.settle()
+        return effect.get("content")
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    assert written(True) == "mine\nof another worker\n"          # alone, all that was added is the test's
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    assert written(True) is None
+    assert written(False).startswith("before")                  # a file written whole belongs to who writes it
+
+
+def test_names_left_in_the_temporary_folder_do_not_run_out(tmp_path):
+    """The same seed draws the same names: after 20 runs that left a file behind, datasette's tests got no name."""
+    import subprocess
+    inject = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src", "pentimenti", "_inject"))
+    code = ("import os, tempfile\nf, a = tempfile.mkstemp(); os.close(f)\nb = tempfile.mktemp(); open(b, 'w').close()\n"
+            "print(os.path.basename(a), os.path.basename(b), os.path.basename(tempfile.mkdtemp()))")
+    seen = []
+    for i in range(50):
+        (tmp_path / "out").mkdir(exist_ok=True), (tmp_path / "tmp").mkdir(exist_ok=True)
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={
+            **os.environ, "PYTHONPATH": inject, "PENTIMENTI_OUT": str(tmp_path / "out"), "PENTIMENTI_SEED": "1", "TMPDIR": str(tmp_path / "tmp")})
+        assert r.returncode == 0, (i, r.stderr[-500:])
+        seen += r.stdout.split()
+    assert len(set(seen)) == 150
+    empty = {**os.environ, "PYTHONPATH": inject, "PENTIMENTI_OUT": str(tmp_path / "out"), "PENTIMENTI_SEED": "1"}
+    first = []
+    for d in "ab":
+        (tmp_path / d).mkdir()
+        first.append(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**empty, "TMPDIR": str(tmp_path / d)}).stdout)
+    assert first[0] == first[1] != ""       # where nothing was left, the names repeat

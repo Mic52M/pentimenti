@@ -8,14 +8,15 @@ import re
 from collections import Counter, defaultdict
 from datetime import timedelta
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from .normalize import norm
 
-TOKEN = re.compile(r"\w+|\W")
+TOKEN = re.compile(r"\d+(?:\.\d+)+|\w+|\W")      # 53.2 is one number, not 53 and 2
 
 
 # Statements that leave nothing behind by themselves. What a rollback undoes is said of the write it undoes.
-_QUIET = ("SELECT", "SAVEPOINT", "RELEASE", "PRAGMA", "BEGIN", "START TRANSACTION", "COMMIT", "ROLLBACK")
+_QUIET = ("SELECT", "EXPLAIN", "ATTACH", "DETACH", "SAVEPOINT", "RELEASE", "PRAGMA", "BEGIN", "START TRANSACTION", "COMMIT", "ROLLBACK")
 
 
 @dataclass
@@ -48,6 +49,7 @@ class Edits:
 
     def __init__(self):
         self.by_key = {}
+        self.ids_move = True    # some scenario inserts more or fewer rows, so automatic keys are not the same
         self.outside = {}       # host -> what it answered on base and on head, to the same request
         self.opened = {}        # route -> (status on base, on head): refused before, answered now, with no credentials
 
@@ -100,16 +102,71 @@ def _returning(s):
     return s[:m.start(1)] + ", ".join(sorted(_split(m[1])))
 
 
+@lru_cache(maxsize=50_000)
 def sql_text(s):
     return _returning(_ddl(_IN.sub("IN (...)", re.sub(r"\s+", " ", norm(s)).strip())))
 
 
+_BIND = re.compile(r"(?<![:\w])[:@$]([A-Za-z_]\w*\d\w*)|%\(([A-Za-z_]\w*\d\w*)\)s")
+
+
+@lru_cache(maxsize=4096)
+def _bind_names(text):
+    """The names of a statement's parameters that hold numbers, and the same names with their numbers counted from 1.
+    A program that builds SQL often numbers them with a counter that never restarts, so they tell how many statements
+    the process ran before."""
+    new, ranks = {}, defaultdict(dict)
+    for m in _BIND.finditer(text):
+        name = m[1] or m[2]
+        if name not in new:
+            parts = re.split(r"(\d+)", name)
+            kind = "#".join(parts[::2])
+            for i in range(1, len(parts), 2):
+                seen = ranks[kind, i]
+                parts[i] = str(seen.setdefault(parts[i], len(seen) + 1))
+            new[name] = "".join(parts)
+    if all(k == v for k, v in new.items()):
+        return text, {}
+    return _BIND.sub(lambda m: m[0].replace(m[1] or m[2], new[m[1] or m[2]], 1), text), new
+
+
+def _renamed(param, names):
+    name, eq, value = param.partition("=")
+    return names.get(name, name) + eq + value
+
+
+def _outside(s):
+    """What a statement says outside parentheses and quotes."""
+    out, depth, quote = [], 0, ""
+    for part in re.split(r"([()'\"`])", s):
+        if quote:
+            quote = "" if part == quote else quote
+        elif part in ("'", '"', "`"):
+            quote = part
+        elif part == "(":
+            depth += 1
+        elif part == ")":
+            depth -= 1
+        elif depth == 0:
+            out.append(part)
+    return " ".join(out)
+
+
+@lru_cache(maxsize=4096)
 def sql_label(s):
     verb = (_VERB.match(s) or [0, "SQL"])[1].upper()
+    if verb == "WITH" and not re.search(r"\(\s*(?:INSERT|UPDATE|DELETE|MERGE)\b", s, re.I):      # named by the statement it leads to
+        m = re.search(r"\b(?:SELECT|INSERT|UPDATE|DELETE|REPLACE|MERGE)\b.*", _outside(s), re.I | re.S)
+        if m:
+            s, verb = m[0], _VERB.match(m[0])[1].upper()
+    if verb == "PRAGMA":        # the same question, whichever table it is about
+        s = re.sub(r"\(.*", "(…)", s, flags=re.S)
     t = _TABLE.search(s)
     if t:
         return f"{verb} {t[1]}"
     s = " ".join(s.split())                     # no table: the statement is short enough to name itself
+    if verb in ("ATTACH", "DETACH"):
+        s = verb + s[len(verb):]
     return s if len(s) <= 40 else s[:39] + "…"
 
 
@@ -138,14 +195,14 @@ _clean = lambda c: re.sub(r'["`]', "", re.sub(r" AS \S+$", "", c))
 
 def sql_columns(s):
     """(skeleton, columns): the statement without its column list, and the list itself."""
-    m = re.match(r"(SELECT (?:DISTINCT )?)(.*?)( FROM .*)$", s)
+    m = re.match(r"(SELECT (?:DISTINCT )?)(.*?)( FROM .*)$", s, re.I)
     if m:
         return m[1] + "..." + m[3], tuple(_clean(c) for c in _split(m[2]))
-    m = re.match(r"(INSERT INTO (\S+) \()([^)]*)\) VALUES .*?( RETURNING .*| ON CONFLICT.*)?$", s)
+    m = re.match(r"(INSERT INTO (\S+?) ?\()([^)]*)\) VALUES ?.*?( RETURNING .*| ON CONFLICT.*)?$", s, re.I)
     if m:
         t = _clean(m[2])
         return m[1] + "..." + (m[4] or ""), tuple(f"{t}.{_clean(c)}" for c in _split(m[3]))
-    m = re.match(r"(UPDATE (\S+) SET )(.*?)( WHERE .*)?$", s)
+    m = re.match(r"(UPDATE (\S+) SET )(.*?)( WHERE .*)?$", s, re.I)
     if m:
         t = _clean(m[2])
         return m[1] + "..." + (m[4] or ""), tuple(f"{t}.{_clean(c.split('=')[0].strip())}" for c in _split(m[3]))
@@ -169,9 +226,10 @@ def _update_names(text):
     return names + [_clean(c).split(".")[-1] for c, _ in conds]
 
 
+@lru_cache(maxsize=50_000)
 def param_names(text, n):
     """Names for the parameters of a simple INSERT or UPDATE, when they line up."""
-    m = re.match(r"INSERT INTO \S+ \(([^)]*)\) VALUES ((?:\([^()]*\)(?:, ?)?)+)", text)
+    m = re.match(r"INSERT INTO \S+ ?\(([^)]*)\) VALUES ?((?:\([^()]*\)(?:, ?)?)+)", text, re.I)
     if m:
         cols = [_clean(c) for c in _split(m[1])]
         rows = re.findall(r"\(([^()]*)\)", m[2])
@@ -190,10 +248,14 @@ def param_names(text, n):
 
 ELAPSED = re.compile(r"duration|elapsed|latency|took|_ms$|millis|time", re.I)
 MEASURED = re.compile(r"duration|elapsed|latency|took|_ms$|millis", re.I)
+SETTING = re.compile(r"(^|_)(timeout|max|min|limit|ttl|interval|delay|threshold|expir\w*|retry|budget)(_|$)", re.I)
 
 
 _TD = re.compile(r"^datetime\.timedelta\(((?:\w+=-?\d+(?:, )?)*|0)\)$")
 _HMS = re.compile(r"^(?:(-?\d+) (?:days?, )?)?(\d+):(\d\d):(\d\d(?:\.\d{1,6})?)$")     # str() of a timedelta, or Django's
+
+
+_SPAN = re.compile(r"(?<![\d:.])(?:\d+ days?, )?\d+:\d\d:\d\d\.\d{6}\b")
 
 
 def _seconds(v):
@@ -214,9 +276,11 @@ def _jitter(name, p, q):
         return a != b and abs(a - b) <= max(0.01 * max(abs(a), abs(b)), 0.01)     # 1%, or 10 ms
     try:
         a, b = float(p), float(q)
-    except ValueError:
-        return False
-    return bool(MEASURED.search(name)) and abs(a - b) <= 0.01 * max(abs(a), abs(b))
+    except ValueError:                          # a text with durations in it, such as a line of a log
+        a, b = _SPAN.findall(p), _SPAN.findall(q)
+        return bool(a) and len(a) == len(b) and _SPAN.sub("", p) == _SPAN.sub("", q) and all(
+            x == y or _jitter(name, x, y) for x, y in zip(a, b))
+    return bool(MEASURED.search(name)) and not SETTING.search(name) and abs(a - b) <= 0.01 * max(abs(a), abs(b))
 
 
 CLOCKY = re.compile(r"^(<time>|<timestamp>|-?\d+(\.\d+)?|datetime\.timedelta\(.*\))$")
@@ -224,37 +288,44 @@ CLOCKY = re.compile(r"^(<time>|<timestamp>|-?\d+(\.\d+)?|datetime\.timedelta\(.*
 
 class Sql:
     """One executed statement, normalised."""
-    __slots__ = ("text", "params", "wild", "undone")
+    __slots__ = ("text", "params", "wild", "again", "undone")
 
     def __init__(self, f):
-        self.text = sql_text(f["text"])
-        self.params = [norm(str(p)) for p in f["params"]]
+        text, names = _bind_names(f["text"])
+        self.text = sql_text(text)
+        self.params = [norm(_renamed(str(p), names) if names else str(p)) for p in f["params"]]
         if f.get("spans"):          # microseconds, where the database has no type for a duration
             spans = {(c, str(v)) for c, v in f["spans"]}
             self.params = [repr(timedelta(microseconds=int(raw))) if (c, str(raw)) in spans else p
                            for c, raw, p in zip(param_names(self.text, len(self.params)), f["params"], self.params)]
-        self.wild = set()
+        self.wild = set()           # the parameters that vary by themselves
+        self.again = {}             # and what the second base run gave for them, where it is known
         self.undone = bool(f.get("undone"))
 
     def matches(self, o):
         return self.text == o.text and len(self.params) == len(o.params) and all(
-            i in self.wild or p == q for i, (p, q) in enumerate(zip(self.params, o.params)))
+            p == q or i in self.wild and not self.beyond(i, q) for i, (p, q) in enumerate(zip(self.params, o.params)))
+
+    def beyond(self, i, q):
+        """What differs in a parameter that varies by itself, outside the part that varies: a text with a random name
+        in it still says something."""
+        return _differ(self.params[i], self.again[i], q) if i in self.again else None
 
 
 def _each_row(s):
     """A statement run for several rows (executemany) as one statement per row, so that the same rows
-    written in other batches compare equal. Only when every row was recorded (up to 20)."""
+    written in other batches compare equal. Only when every row was recorded (up to 200)."""
     n, first = _many(s)
     if n == 1 and first is s.params:
         return [s]
     rest = s.params[1:]
     width = len(first)
-    if n > 20 or not width or len(rest) != n * width:
+    if n > ROWS or not width or len(rest) != n * width:
         return [s]
     out = []
     for i in range(n):
         one = Sql.__new__(Sql)
-        one.text, one.params, one.wild, one.undone = s.text, rest[i * width:(i + 1) * width], set(), s.undone
+        one.text, one.params, one.wild, one.again, one.undone = s.text, rest[i * width:(i + 1) * width], set(), {}, s.undone
         out.append(one)
     return out
 
@@ -276,34 +347,192 @@ def align(a, b, key):
     return pairs, left, [y for j, y in enumerate(b) if j not in used]
 
 
-def learn_volatile(base, again):
-    """SQL parameters that hold a clock or an elapsed time: volatile for that statement everywhere."""
-    seen, out = Counter(), defaultdict(set)
+def pair_runs(a, b):
+    """Pair the statements of the two base runs: first those that are the same, values included, then the others in
+    order. Paired in order alone, the same two rows written the other way round look like values that vary."""
+    exact = lambda s: (s.text, tuple(s.params))
+    same, a, b = align(a, b, exact)
+    pairs, a, b = align(a, b, lambda s: s.text)
+    return same + pairs, a, b
+
+
+def learn_volatile(base, again, head):
+    """SQL parameters that hold a clock or an elapsed time: volatile for that statement everywhere. A whole number is one
+    only by its name: a key or a flag that a random test changes in a few scenarios is compared in all the others.
+
+    A clock gives another value at every run. A random price gives another one with another seed, and the same on head,
+    which has the seed of the first base run: where the base runs differ, head tells which it is."""
+    clock, seed = Counter(), Counter()
     for name, a in base.items():
         b = again.get(name)
         if b is None or len(a.sql) != len(b.sql):
             continue
-        for x, y in zip(a.sql, b.sql):
-            if x.text == y.text and len(x.params) == len(y.params):
+        found = []
+        for x, y in pair_runs(a.sql, b.sql)[0]:
+            if len(x.params) == len(y.params):
                 for i, (p, q) in enumerate(zip(x.params, y.params)):
                     if p != q and CLOCKY.match(p) and CLOCKY.match(q):
-                        seen[x.text, i] += 1
-                        if "." in p + q or seen[x.text, i] == 3 or ELAPSED.search(param_names(x.text, len(x.params))[i]):
-                            out[x.text].add(i)
+                        if "." in p + q or ELAPSED.search(param_names(x.text, len(x.params))[i]):
+                            found.append((x, i))
+        if found:
+            now = {id(x): z for x, z in pair_runs(a.sql, head[name].sql)[0]} if name in head else {}
+            for x, i in found:
+                z = now.get(id(x))
+                same = z is not None and len(z.params) == len(x.params) and z.params[i] == x.params[i]
+                (seed if same else clock)[x.text, i] += 1
+    out = defaultdict(set)
+    for (text, i), n in clock.items():
+        if n >= seed[text, i]:
+            out[text].add(i)
+    return out
+
+
+_HERE = re.compile(r"\S+ (?:127\.0\.0\.1|localhost|::1|\[::1\])(?:[:/]|$)")
+
+
+def _waits(effects):
+    """Calls to a server on this machine made again because it was not ready: how many it takes is a matter of time.
+    Those that got no connection, when the same is made later, and those to read that are the same as the next, answer
+    included. The last one stays, whatever it got."""
+    out, again, later, after = set(), set(), set(), None
+    for n in range(len(effects) - 1, -1, -1):
+        kind, name, f = effects[n]
+        if kind == "http" and _HERE.match(name):
+            if name in later and str(f.get("status")).startswith("raised ") and "Connect" in str(f["status"]):
+                out.add(n)
+            elif name.startswith(("GET ", "HEAD ")) and (name, f) == after:
+                again.add(n)
+            later.add(name)
+            after = (name, f)
+    return out, again
+
+
+def _asked_until_ready(base, again):
+    """The calls repeated a different number of times in the two base runs. A call that is made twice each time, or only
+    on head, is what the code does."""
+    count = lambda raw: Counter(norm(raw["effects"][n][1]) for n in _waits(raw["effects"])[1])
+    out = set()
+    for name, a in base.items():
+        if name in again:
+            x, y = count(a), count(again[name])
+            out.update(k for k in x.keys() | y.keys() if x[k] != y[k])
     return out
 
 
 class Scenario:
-    def __init__(self, raw):
+    def __init__(self, raw, polled=()):
         self.ok, self.error = raw["ok"], raw.get("error", "")
-        self.sql = [q for k, _, f in raw["effects"] if k == "sql" for q in _each_row(Sql(f))]
+        # ";" alone is how a driver asks whether the connection is alive
+        self.sql = [q for k, _, f in raw["effects"] if k == "sql" and f["text"].strip(" ;\r\n\t") for q in _each_row(Sql(f))]
         # A file event says only that a file was written or removed: how many times is not behaviour
         # (a log opened to create it, then by its handler, depends on which parallel worker came first).
         files = set()
-        self.other = [Other(k, i, f) for k, i, f in raw["effects"] if k != "sql"
+        waits, more = _waits(raw["effects"])
+        waits |= {n for n in more if polled and norm(raw["effects"][n][1]) in polled}
+        self.other = [Other(k, i, f) for n, (k, i, f) in enumerate(raw["effects"]) if k != "sql" and n not in waits
                       and not (k == "file" and (i in files or files.add(i)))]
         self.size = len(raw["effects"])
         self.expect = raw.get("expect")
+        self.at, self.took = raw.get("at", 0), raw.get("took", 0)
+
+    def masked(self):
+        """Two maps from (kind, what, field): to the times written there, and to the values that look random."""
+        times, values = defaultdict(list), defaultdict(list)
+
+        def note(key, v):
+            times[key].extend(getattr(v, "times", ()))
+            values[key].extend(getattr(v, "looks_random", ()))
+
+        for s in self.sql:
+            if not s.undone:
+                for i, p in enumerate(s.params):
+                    note(("sql", s.text, (i, len(s.params))), p)
+        for o in self.other:
+            note((o.kind, _where(o), "address"), o.name)
+            for path, v in _leaves(o.tree):
+                note((o.kind, _where(o), path), v)
+        return times, values
+
+
+def _leaves(v, path=""):
+    if isinstance(v, dict):
+        for k, x in v.items():
+            yield from _leaves(x, f"{path}.{k}" if path else str(k))
+    elif isinstance(v, list):
+        for x in v:
+            yield from _leaves(x, path + "[]")
+    elif isinstance(v, str):
+        yield path, v
+
+
+def _title(kind, what, field):
+    if kind == "sql":
+        return f"{sql_label(what)}: {param_names(what, field[1])[field[0]]} has a new value"
+    return f"{what}: {re.sub('^body[.]?', '', field) or 'body'}"
+
+
+_UNITS = ((86400, "day"), (3600, "hour"), (60, "minute"), (1, "second"))
+
+
+def _shift(seconds):
+    """`29 days later`, in the largest unit that says it to within the unit below."""
+    n = abs(seconds)
+    size, unit = next(((s, u) for s, u in _UNITS if n >= s), _UNITS[-1])
+    k = round(n / size)
+    if size > 1 and abs(n - k * size) > 0.02 * n:       # 90 minutes, not 2 hours
+        size, unit = _UNITS[[s for s, _ in _UNITS].index(size) + 1]
+        k = round(n / size)
+    return f"{k} {unit}{'s' * (k != 1)} {'later' if seconds > 0 else 'earlier'}"
+
+
+def compare_masked(name, a, b, n, edits):
+    (ta, va), (tb, vb), (tn, vn) = a.masked(), b.masked(), n.masked()
+    compare_times(name, a, b, n, ta, tb, tn, edits)
+    # The two base runs draw different random numbers, and start ten seconds apart: a value that both of them have
+    # is not random, whatever it looks like. A price's id, a commit, a fixed uuid.
+    for key, old in va.items():
+        again, new = vb.get(key, ()), vn.get(key, ())
+        if not old or not len(old) == len(again) == len(new):
+            continue
+        lost = list(((Counter(old) & Counter(again)) - Counter(new)).elements())
+        came = list((Counter(new) - Counter(old) - Counter(again)).elements())
+        if lost and came:
+            edits.add(name, ("fixed", *key, lost[0], came[0]), key[0], _title(*key), lost[0], came[0])
+            continue
+        # A shorter token is easier to guess. By more than a fifth: what is compressed before it is encoded, such as
+        # Django's session data, moves by a few characters with its content.
+        la, lb, ln = (sorted(map(len, v)) for v in (old, again, new))
+        far = [(i, j) for i, j in zip(la, ln) if abs(i - j) > max(2, i / 5)]
+        if la == lb and far:
+            i, j = far[0]
+            edits.add(name, ("random", *key, i, j), key[0], _title(*key), f"{i} random characters", f"{j} random characters")
+
+
+def compare_times(name, a, b, n, ta, tb, tn, edits):
+    """Times are masked, or the seconds a test takes would make each one a change. The clock starts every scenario at
+    the same instant in every run, so two runs of the same code give times apart by no more than what the scenario
+    took: what differs by more was computed differently."""
+    slack = 15 + a.took + b.took + n.took       # 15 seconds for what fixtures and imports do before a scenario
+    for key, old in ta.items():
+        again, new = tb.get(key, ()), tn.get(key, ())
+        if not old or not len(old) == len(again) == len(new):
+            continue        # there or not there: said by the comparison of the effects themselves
+        kind, what, field = key
+        title = _title(*key)
+        old, again, new = sorted(old), sorted(again), sorted(new)
+        apart = lambda x, y, sx, sy: min(abs(x[0] - y[0]), abs((x[0] - sx) - (y[0] - sy)))    # or a scenario started elsewhere
+        if any(apart(x, y, a.at, b.at) > slack for x, y in zip(old, again)):
+            continue        # varies by itself
+        for x, y in zip(old, new):
+            if apart(x, y, a.at, n.at) > slack:
+                by = _shift(y[0] - x[0])
+                edits.add(name, ("time", what, field, by), kind, title, x[2], f"{y[2]} ({by})")
+                break
+        else:
+            styles = [sorted(t[1] for t in run) for run in (old, again, new)]
+            if styles[0] == styles[1] != styles[2]:
+                x, y = next(((x, y) for x, y in zip(old, new) if x[1] != y[1]), (old[0], new[0]))
+                edits.add(name, ("time style", what, field, x[1], y[1]), kind, title, x[2], y[2])
 
 
 def compare_writes(name, a, b, n, volatile, edits):
@@ -334,6 +563,7 @@ def compare_writes(name, a, b, n, volatile, edits):
     compare_sql(name, *kept, volatile, edits)
     if any(undone):
         inner = Edits()
+        inner.ids_move, inner.by_chance = edits.ids_move, edits.by_chance
         compare_sql(name, *undone, volatile, inner)
         edits.merge_undone(inner)
 
@@ -345,15 +575,8 @@ def _take(run, label, k, like):
     run[:] = [s for s in run if id(s) not in drop]
 
 
-def compare_sql(name, a, b, n, volatile, edits):
-    pairs, _, _ = align(a, b, lambda s: s.text)
-    stable = len(pairs) == len(a) == len(b)
-    for x, y in pairs:
-        if len(x.params) == len(y.params):
-            x.wild = {i for i, (p, q) in enumerate(zip(x.params, y.params)) if p != q}
-    for s in a:
-        s.wild |= volatile.get(s.text, set())
-    # 1. drop everything that matches
+def _unmatched(a, n):
+    """The statements of each run that the other does not have."""
     rest, pool = [], defaultdict(list)
     for s in n:
         pool[s.text].append(s)
@@ -364,11 +587,28 @@ def compare_sql(name, a, b, n, volatile, edits):
         else:
             pool[s.text].pop(hit)
     alive = {id(s) for l in pool.values() for s in l}
-    new = [s for s in n if id(s) in alive]
+    return rest, [s for s in n if id(s) in alive]
+
+
+def compare_sql(name, a, b, n, volatile, edits):
+    pairs, _, _ = pair_runs(a, b)
+    stable = len(pairs) == len(a) == len(b)
+    for x, y in pairs:
+        if len(x.params) == len(y.params):
+            x.again = {i: q for i, (p, q) in enumerate(zip(x.params, y.params)) if p != q}
+            x.wild = set(x.again)
+    for s in a:
+        s.wild |= volatile.get(s.text, set())
+        for i in volatile.get(s.text, ()):
+            s.again.pop(i, None)        # a clock or an elapsed time: no part of it says anything
+    # 1. drop everything that matches
+    rest, new = _unmatched(a, n)
     if not stable and (rest or new):
-        # The number of statements changes by itself: only the exact same seed is comparable.
-        if Counter(s.text for s in a) == Counter(s.text for s in n):
-            return
+        # What the second base run did not do either, or did as well, is nothing new
+        skipped, extra = ([s for s in l if edits.by_chance(sql_label(s.text))] for l in _unmatched(a, b))
+        skipped = {id(s) for s in skipped}
+        rest = [s for s in rest if id(s) not in skipped]
+        new = _unmatched(extra, new)[1]
     # 2. same statement, different values
     pairs, rest, new = align(rest, new, lambda s: s.text)
     for x, y in pairs:
@@ -385,20 +625,22 @@ def compare_sql(name, a, b, n, volatile, edits):
         if len(x.params) > 8 and Counter(x.params) == Counter(y.params):
             continue                        # the same rows in another order
         for i, (p, q) in enumerate(zip(x.params, y.params)):
-            if names[i] == "id" and re.fullmatch(r"\d+ \d+", f"{p} {q}"):
-                continue                    # automatic keys shift when an earlier row is added or removed
-            if p != q and i not in x.wild and not _jitter(names[i], p, q):
+            if edits.ids_move and names[i] == "id" and x.text[:6].upper() != "INSERT" and re.fullmatch(r"\d+ \d+", f"{p} {q}"):
+                continue                    # automatic keys shift when an earlier row is added or removed; an INSERT given one chose it
+            if p != q and i in x.wild:
+                p, q = x.beyond(i, q) or (p, p)
+            if p != q and not _jitter(names[i], p, q):
                 # a named column with the same values is one change whatever the statement's shape
                 where = x.text if names[i].startswith("parameter ") else sql_label(x.text)
                 edits.add(name, ("value", where, names[i], p, q), "sql", f"{sql_label(x.text)}: {names[i]} has a new value", p, q)
     # 3. same statement, different columns
     pairs, rest, new = align(rest, new, lambda s: sql_columns(s.text)[0])
     for x, y in pairs:
-        _edit_sql(name, x.text, y.text, edits)
+        _edit_sql(name, x, y, edits)
     # 4. same verb and table
     pairs, rest, new = align(rest, new, lambda s: sql_label(s.text))
     for x, y in pairs:
-        _edit_sql(name, x.text, y.text, edits)
+        _edit_sql(name, x, y, edits)
     for what, left in (("no longer runs", rest), ("now also runs", new)):
         for label, k in Counter(sql_label(s.text) for s in left).items():
             s = _rows([s for s in left if sql_label(s.text) == label])
@@ -435,7 +677,7 @@ def _rows(stmts):
 
 
 _HOLE = r"(?:\?|%s|:\w+)"
-_COND = re.compile(r"([\w.\"`]+) ?(=|<=|>=|<>|!=|<|>| LIKE ) ?" + _HOLE)
+_COND = re.compile(r"(?<![\w.\"`])([\w.\"`]+) ?(=|<=|>=|<>|!=|<|>| LIKE ) ?" + _HOLE)
 
 
 def _update(s):
@@ -456,13 +698,16 @@ def _update(s):
 _ROWS = re.compile(r"^'?(\d+) rows'?$")
 
 
+ROWS = 200      # rows of one executemany recorded in full, as in the recorder
+
+
 def _many(s):
     """(rows, params of the first row): executemany is recorded as 'N rows' and the values of each row."""
     m = _ROWS.match(s.params[0]) if s.params else None
     if not m:
         return 1, s.params
     n, rest = int(m[1]), s.params[1:]
-    width = len(rest) // min(n, 20) if n and rest else 0
+    width = len(rest) // min(n, ROWS) if n and rest else 0
     return n, rest[:width]
 
 
@@ -471,7 +716,7 @@ def describe(s):
     n, first = _many(s)
     if n != 1 or first is not s.params:
         one = Sql.__new__(Sql)
-        one.text, one.params, one.wild, one.undone = s.text, first, set(), s.undone
+        one.text, one.params, one.wild, one.again, one.undone = s.text, first, set(), {}, s.undone
         d = describe(one)
         return d if n == 1 else f"{n} rows, e.g. {d}"
     if s.text.startswith("UPDATE") and _update(s):
@@ -506,7 +751,65 @@ def _columns_title(labels, gone, came, kept=()):
     return f"{table + ': ' if table else ''}{'; '.join(parts)} (in {where})"
 
 
-def _edit_sql(name, x, y, edits):
+_HOLES = re.compile(r"\?|%s")
+
+
+def _cells(s):
+    """The rows a simple INSERT or UPDATE writes, as [{column: (value, whether it varies by itself)}]. None if unsure."""
+    if len(_HOLES.findall(s.text)) != len(s.params):
+        params = None       # named or numbered placeholders: they stay as they are written
+    else:
+        params = iter([(p, i in s.wild) for i, p in enumerate(s.params)])
+
+    def fill(expr):
+        wild = False
+
+        def one(m):
+            nonlocal wild
+            p, w = next(params)
+            wild |= w
+            return p
+        return (_HOLES.sub(one, expr) if params else expr).strip(), wild
+
+    m = re.match(r"INSERT INTO \S+ ?\(([^)]*)\) VALUES ?(.*)$", s.text, re.I)
+    if m:
+        cols, rows = [_clean(c) for c in _split(m[1])], []
+        for group in _split(m[2]):
+            g = re.match(r"\((.*)\)(?: (?:RETURNING|ON CONFLICT|ON DUPLICATE) .*)?$", group)
+            items = _split(g[1]) if g else ()
+            if len(items) != len(cols):
+                break
+            rows.append(dict(zip(cols, map(fill, items))))
+        return rows or None
+    m = re.match(r"UPDATE \S+ SET (.*?)(?: WHERE .*)?$", s.text, re.I)
+    if m:
+        items = [i.partition("=") for i in _split(m[1])]
+        return [{_clean(c.strip()): fill(v) for c, _, v in items}]
+    return None
+
+
+def _edit_values(name, x, y, edits):
+    """Two statements on the same columns whose texts differ: in the values written in them, in how many rows they
+    write, or only in the order of the columns."""
+    label, rx, ry = sql_label(x.text), _cells(x), _cells(y)
+    if not rx or not ry:
+        p, q = trim(x.text, y.text, 6)
+        edits.add(name, ("shape", label, p, q), "sql", f"{label}: query changed", p, q)
+        return
+    if len(rx) != len(ry):
+        show = lambda r: f"{len(r)} row{'s' * (len(r) != 1)}"
+        edits.add(name, ("rows", label, len(rx), len(ry)), "sql", f"{label}: number of rows", show(rx), show(ry))
+        return
+    for one, two in zip(rx, ry):
+        for col, (p, wild) in one.items():
+            q = two.get(col, (p,))[0]
+            if p != q and not wild and not _jitter(col, p, q) and not (
+                    edits.ids_move and col == "id" and re.fullmatch(r"\d+ \d+", f"{p} {q}")):
+                edits.add(name, ("value", label, col, p, q), "sql", f"{label}: {col} has a new value", p, q)
+
+
+def _edit_sql(name, a, b, edits):
+    x, y = a.text, b.text
     sx, cx = sql_columns(x)
     sy, cy = sql_columns(y)
     gone, came = [c for c in cx if c not in cy], [c for c in cy if c not in cx]
@@ -517,7 +820,9 @@ def _edit_sql(name, x, y, edits):
             e = edits.by_key[("sql",) + key]
             e.labels.add(sql_label(x))
             e.title = _columns_title(e.labels, gone, came, cy if sql_label(x).startswith(("UPDATE", "INSERT")) else ())
-        return  # same columns in another order
+        else:
+            _edit_values(name, a, b, edits)
+        return
     p, q = trim(sx, sy, 6)
     edits.add(name, ("shape", sql_label(x), p, q), "sql", f"{sql_label(x)}: query changed", p, q)
 
@@ -542,8 +847,12 @@ def diff_tree(x, m, y, path=""):
     if isinstance(x, dict) and isinstance(y, dict):
         if not isinstance(m, dict):
             return
+        # Names with a number that is not the same in the two base runs, such as a counter that never restarts
+        counted = {_NUMBER.sub("#", str(k)) for k in x.keys() ^ m.keys()}
         for k in list(x) + [k for k in y if k not in x]:
             p = f"{path}.{k}" if path else k
+            if counted and k not in x and _NUMBER.search(str(k)) and _NUMBER.sub("#", str(k)) in counted:
+                continue
             if (k in m) != (k in x):
                 continue
             if k not in y:
@@ -564,6 +873,9 @@ def diff_tree(x, m, y, path=""):
         if not gone and not came:
             if [j for _, (j, _) in pairs] != sorted(j for _, (j, _) in pairs):
                 yield "order", path, " / ".join(label(v) for v in x[:4]), " / ".join(label(v) for v in y[:4])
+            else:       # what varies in one item is not the same as what varies in the others
+                for (i, u), (_, w) in pairs:
+                    yield from diff_tree(u, m[i], w, p)
             return
         if len(gone) == len(came) and all(isinstance(v, dict) for v in x + y):
             # the items gained or lost a field: match them on the fields both versions have
@@ -586,8 +898,13 @@ def diff_tree(x, m, y, path=""):
             yield "fewer", path, " / ".join(label(v) for _, v in gone[:4]), str(len(gone))
         if came:
             yield "more", path, str(len(came)), " / ".join(label(v) for _, v in came[:4])
-    elif x != y and not _masked(x, m, y):
-        yield "value", path, x, y
+    elif x != y or isinstance(x, (bool, int, float)) and type(x) is not type(y):
+        real = _differ(x, m, y)
+        if real:
+            yield "value", path, *real
+
+
+_NUMBER = re.compile(r"\d+")
 
 
 def _drop(v, wild, path=""):
@@ -659,7 +976,8 @@ def compare_others(name, a, b, n, edits):
     servers = {}
     for x, y in pairs:
         m = mask.get(id(x))
-        if x.kind == "http" and m is not None and str(x.tree.get("status")) == str(m.tree.get("status")) != str(y.tree.get("status")) \
+        # On this machine it is the app itself, or a stand-in made by the tests: its answers are to be compared
+        if x.kind == "http" and not _HERE.match(x.name) and m is not None and str(x.tree.get("status")) == str(m.tree.get("status")) != str(y.tree.get("status")) \
                 and {k: v for k, v in x.tree.items() if k != "status"} == {k: v for k, v in y.tree.items() if k != "status"}:
             servers[_host(x)] = (str(x.tree.get("status")), str(y.tree.get("status")))
     if servers:     # the code sent the same thing: the server answered differently, and what follows from it is not the code's
@@ -772,7 +1090,7 @@ def _edit_tree(name, x, m, y, edits):
 _HIDDEN = re.compile(r"<(head|script|style|nav|header|footer|noscript|svg)\b.*?</\1\s*>|<!--.*?-->", re.S | re.I)
 
 
-_MASK = re.compile(r"<(time|timestamp|uuid|token|hex|addr|hash|tmp|random|blob|host|savepoint|n|value|msgid)>")
+_MASK = re.compile(r"<(time|timestamp|uuid|token|hex|addr|hash|tmp|random|blob|host|savepoint|n|value|msgid|varies)>")
 
 
 def _is_html(v):
@@ -795,16 +1113,92 @@ def _text(v):
     return (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str) if v is not None else "null")[:300]
 
 
-def _masked(p, again, q):
-    """True when p and q differ only where p already differs from the second base run."""
+VARIES = "<varies>"
+_ID = re.compile(r"[\w-]{16,}|<(?:token|hex|uuid)>")
+
+
+def _differ(p, again, q):
+    """p and q, with `<varies>` where they differ only because p already differs from the second base run there.
+    None when they differ nowhere else."""
     if p == again:
-        return False
+        return p, q
     if not all(isinstance(v, str) for v in (p, again, q)):
-        return type(p) is type(again) is type(q) or None in (p, again, q)
+        return None if type(p) is type(again) is type(q) or None in (p, again, q) else (p, q)
+    if all(_ID.fullmatch(v) for v in (p, again, q)):
+        return None                     # a random name, whether it happens to hold a dash or a digit or not
     tp, ta, tq = (TOKEN.findall(v) for v in (p, again, q))
-    if len(tp) != len(ta):
-        return True                     # the length itself is random
-    return len(tp) == len(tq) and all(i != j or i == k for i, j, k in zip(tp, ta, tq))
+    if len(tp) != len(ta):              # a random part of random length: the lines around it still say something
+        lines = [_lines(v) for v in (p, again, q)]
+        return _differ_lines(*lines) if min(map(len, lines)) > 1 else _differ_ends(tp, ta, tq)
+    if len(tp) == len(tq):
+        if all(i != j or i == k for i, j, k in zip(tp, ta, tq)):
+            return None
+        for n, (i, j, k) in enumerate(zip(tp, ta, tq)):
+            if i != j and i != k:
+                tp[n] = tq[n] = VARIES
+        return "".join(tp), "".join(tq)
+    # Tokens were added or taken away: what varies can be told apart only before and after them
+    for step in (1, -1):
+        for n in range(min(len(tp), len(tq))):
+            at = n if step == 1 else -1 - n
+            if tp[at] != tq[at]:
+                if tp[at] in (ta[at], VARIES) or tq[at] == VARIES:
+                    break
+                tp[at] = tq[at] = VARIES
+    return "".join(tp), "".join(tq)
+
+
+def _lines(text):
+    return [l for l in map(str.strip, re.split(r"\n|(?<=>)", text)) if l]
+
+
+def _differ_ends(tp, ta, tq):
+    """One line whose random part changes length ("Kevin Hill logged in", "Mary Ann Smith logged in"): what comes before
+    and after that part in both base runs must be in head too, but for a word that may be there by chance."""
+    def shared(a, b):
+        n = 0
+        while n < min(len(a), len(b)) and a[n] == b[n]:
+            n += 1
+        return n
+    for a, b, c in ((tp, ta, tq), (tp[::-1], ta[::-1], tq[::-1])):
+        n = shared(a, b)
+        if n > 3 and shared(a, c) < n - 2:
+            return "".join(tp), "".join(tq)
+    return None
+
+
+def _differ_lines(lp, la, lq):
+    """The same for a page. A line that both base runs have, as many times, is fixed, and head must have it as many
+    times; a line of head that neither has is a change unless it stands where they differ from each other."""
+    from difflib import SequenceMatcher
+    cp, ca, cq = Counter(lp), Counter(la), Counter(lq)
+    wild = {l for l in cp.keys() | ca.keys() if cp[l] != ca[l]}
+    moves = {(i, j): (k, l) for tag, i, j, k, l in SequenceMatcher(None, lp, la).get_opcodes() if tag == "replace"}
+    old, new, real = [], [], False
+    for tag, i, j, k, l in SequenceMatcher(None, lp, lq).get_opcodes():
+        gone, came = lp[i:j], lq[k:l]
+        if tag == "equal":
+            old += gone
+            new += came
+            continue
+        a, b = moves.get((i, j), (0, 0))
+        if j - i == b - a == l - k:         # line by line: a word may have changed next to one that varies
+            pairs = [_differ(*t) if t[0] != t[2] else (t[0], t[2]) for t in zip(gone, la[a:b], came)]
+            real |= any(t and t[0] != t[1] for t in pairs)
+            old += [t[0] if t else VARIES for t in pairs]
+            new += [t[1] if t else VARIES for t in pairs]
+            continue
+        here = any(x in wild for x in lp[max(0, i - 1):j + 1])
+        lost = [x for x in gone if x not in wild and cq[x] != cp[x]]
+        more = [x for x in came if x not in wild and (cq[x] != cp[x] if x in cp else not here)]
+        if lost or more:
+            real = True
+            old += lost
+            new += more
+        elif here:
+            old.append(VARIES)
+            new.append(VARIES)
+    return ("\n".join(old), "\n".join(new)) if real else None
 
 
 def trim(p, q, context):
@@ -830,7 +1224,7 @@ def trim(p, q, context):
 _EXC = re.compile(r"^(?:E\s+)?((?:[\w.]+\.)?\w*(?:Error|Exception|Failure|Exit|Interrupt)\b.*)$")
 
 
-_TREE = re.compile(r"[^\s'\"(]*/pentimenti-[^/\s]+/tree/")
+_TREE = re.compile(r"(?<![^\s'\"(])[^\s'\"(]*/pentimenti-[^/\s]+/tree/")
 
 
 def _reason(error):
@@ -899,7 +1293,8 @@ def find_risks(A, B, N, edits, opened):
         if m:
             later.append((6, f"now deletes from {m[1]}", e.scenarios - late))
     def hosts(s):
-        return {_host(o) for o in s.other if o.kind == "http"}
+        return {_host(o) for o in s.other if o.kind == "http"} | {
+            o.loose.split(" ", 1)[-1] for o in s.other if o.kind == "socket"}
 
     def rcpts(s):
         got = set()
@@ -938,11 +1333,125 @@ def _unused_mocks(a, n):
     return sorted(g for g in gone if not any(h != g and h.startswith(g) for h in gone))[:2]
 
 
-def compare(base, again, head):
-    """Each argument maps scenario name to its raw record. Returns the report data."""
-    A, B, N = ({k: Scenario(v) for k, v in d.items()} for d in (base, again, head))
-    volatile, edits = learn_volatile(A, B), Edits()
+def _settle(A, X, known=None):
+    """Work left to a thread that no test waits for ends in the test that started it or in the next one, by chance.
+    An effect missing from a scenario, and found one time more and identical in the one just before or after it, is put
+    back where the first run had it. Returns how many of each, for the report to say so.
+
+    A condition turned around does the same: the email of one test is sent in the next. So on head only what is in
+    `known`, seen to move by itself between the two base runs, is put back."""
+    moved, order = Counter(), [k for k in A if k in X]
+    kind = lambda e: e.text if isinstance(e, Sql) else (e.kind, e.name)
+    rough = lambda s: Counter(map(kind, s.sql + s.other))
+    exact = lambda e: (e.text, tuple(e.params)) if isinstance(e, Sql) else (e.kind, e.name, repr(e.tree))
+    named = lambda e: sql_label(e.text) if isinstance(e, Sql) else _where(e)
+    if known is not None and not known:
+        return moved
+    differ = {k for k in order if rough(A[k]) != rough(X[k])}
+    for s, t in zip(order, order[1:]):
+        if s not in differ or t not in differ:
+            continue
+        for home, other, at in ((s, t, None), (t, s, 0)):          # late, it goes last; early, first
+            for part in ("sql", "other"):
+                a, x, c, y = (getattr(d[k], part) for k in (home, other) for d in (A, X))
+                back = (Counter(map(exact, a)) - Counter(map(exact, x))) & (Counter(map(exact, y)) - Counter(map(exact, c)))
+                # One is missing here and there is one too many there: with a counter in it, the effect of one
+                # scenario can look the same as that of the next
+                short = Counter(map(kind, a)) - Counter(map(kind, x)) if back else {}
+                spare = Counter(map(kind, y)) - Counter(map(kind, c)) if back else {}
+                for e in list(y) if back else ():
+                    if back[exact(e)] and short[kind(e)] and spare[kind(e)] and (known is None or named(e) in known):
+                        for left, k in ((back, exact(e)), (short, kind(e)), (spare, kind(e))):
+                            left[k] -= 1
+                        del y[next(i for i, z in enumerate(y) if z is e)]
+                        x.insert(len(x) if at is None else at, e)
+                        moved[named(e)] += 1
+    return moved
+
+
+def _by_chance(A, B, N):
+    """Whether what a label names runs more or fewer times by chance, as a function of the label.
+
+    A test that creates a random number of rows gives other counts with another seed. Head has the seed of the first base
+    run, so there it gives the same counts, and any difference is the code's. A cache that lasts a second gives other counts
+    at every run. So, in the scenarios where the two base runs differ: does head agree with the first? It does in all of
+    them on Mealie, in less than half on datasette. All labels together say which kind of suite it is, those seen to
+    differ in eight scenarios or more if there are any: a name with a random part differs once, whatever the kind. Then
+    one label is the exception only if it says so itself; a change in the code makes head disagree here and there."""
+    differ, agree = Counter(), Counter()
+    count = lambda s: Counter([sql_label(q.text) for q in s.sql] + [_where(o) for o in s.other])
+    for name, a in A.items():
+        if name in B and name in N:
+            x, y = count(a), count(B[name])
+            if x != y:
+                z = count(N[name])
+                for l in x.keys() | y.keys():
+                    if x[l] != y[l]:
+                        differ[l] += 1
+                        agree[l] += x[l] == z[l]
+    often = {l for l, n in differ.items() if n >= 8} or set(differ)
+    total = sum(differ[l] for l in often)
+    seeded = total >= 8 and sum(agree[l] for l in often) >= .85 * total
+    if seeded:
+        return lambda l: agree[l] < .5 * differ[l]
+    return lambda l: differ[l] < 8 or agree[l] < .85 * differ[l]
+
+
+def _wavering(A, B):
+    """In how many scenarios each statement runs more or fewer times in one base run than in the other."""
+    out = Counter()
+    for name, a in A.items():
+        if name in B:
+            x, y = (Counter(sql_label(q.text) for q in s.sql) for s in (a, B[name]))
+            out.update(l for l in x.keys() | y.keys() if x[l] != y[l])
+    return out
+
+
+def _drop_restless(waver, edits, by_chance):
+    """Reads that run more or fewer times by themselves: a cache that lasts a second, a connection for each thread.
+    Where that happens in two scenarios or more, that it happens in up to twice as many on head says nothing. Returns them, with in how
+    many scenarios the two base runs differ, for the report to say so."""
+    keys = [k for k, e in edits.by_key.items() if k[:1] == ("sql",) and k[1] in ("no longer runs", "now also runs") and e.is_read]
+    out = {}
+    for k in keys:
+        if waver[k[2]] >= 2 and by_chance(k[2]) and len(edits.by_key[k].scenarios) <= 2 * waver[k[2]]:
+            del edits.by_key[k]
+            out[k[2]] = waver[k[2]]
+    return out
+
+
+def _keep_repeated(edits, other):
+    """Leave only the changes seen in a second run of head too, scenario by scenario. Returns the titles of the others,
+    with in how many scenarios each was seen once."""
+    seen, once = {(e.title, s) for e in other["edits"] for s in e.scenarios}, Counter()
+    for key, e in list(edits.by_key.items()):
+        gone = {s for s in e.scenarios if (e.title, s) not in seen}
+        if gone:
+            once[e.title] += len(gone)
+            e.scenarios -= gone
+            e.count = max(e.count - len(gone), len(e.scenarios))
+            if not e.scenarios:
+                del edits.by_key[key]
+            elif e.shown_in in gone:
+                e.shown_in = min(e.scenarios)
+    edits.opened = {k: v for k, v in edits.opened.items() if k in other["opened_how"]}
+    return dict(once)
+
+
+def compare(base, again, head, repeat=None):
+    """Each argument maps scenario name to its raw record. Returns the report data. `repeat` is a second run of head:
+    a change that it does not show too is set aside."""
+    other = compare(base, again, repeat) if repeat else None
+    polled = _asked_until_ready(base, again)
+    A, B, N = ({k: Scenario(v, polled) for k, v in d.items()} for d in (base, again, head))
+    waver = _wavering(A, B)
+    by_chance = _by_chance(A, B, N)
+    moved = _settle(A, N, {l for l in _settle(A, B) if by_chance(l)})
+    volatile, edits = learn_volatile(A, B, N), Edits()
+    edits.by_chance = by_chance
     broken, fixed, missing, fixed_why, mock_gone = [], [], [], {}, {}
+    inserts = lambda s: Counter(sql_label(q.text) for q in s.sql if q.text[:6].upper() == "INSERT")
+    edits.ids_move = set(A) != set(N) or any(a.ok != N[k].ok or inserts(a) != inserts(N[k]) for k, a in A.items())
     # pytest records a file that does not import as a failed scenario named after the file
     uncollected = {k: _reason(a.error) for k, a in A.items()
                    if "::" not in k and not a.ok and k not in N and any(m.startswith(k + "::") for m in N)}
@@ -965,6 +1474,9 @@ def compare(base, again, head):
             continue
         compare_writes(name, a.sql, b.sql, n.sql, volatile, edits)
         compare_others(name, a.other, b.other, n.other, edits)
+        compare_masked(name, a, b, n, edits)
+    restless = _drop_restless(waver, edits, by_chance)
+    once = _keep_repeated(edits, other) if other else {}
     touched = {s for e in edits.by_key.values() for s in e.scenarios}
     # Scenarios that ran on head only, or that now pass, went further than on base: they can leave data
     # behind for the ones after them, when they share a database.
@@ -979,7 +1491,8 @@ def compare(base, again, head):
     risks = find_risks(A, B, N, edits.list(), edits.opened)
     return dict(scenarios=len(A) - len(uncollected), effects=sum(a.size for a in A.values()), changed=len(touched),
                 broken=broken, mock_gone=mock_gone, after_further=after, further=len(further), uncollected=uncollected,
-                head_only=sorted(k for k in N if k not in A), fixed=fixed, fixed_why=fixed_why, missing=missing, edits=edits.list(), outside=edits.outside,
+                head_only=sorted(k for k in N if k not in A), fixed=fixed, fixed_why=fixed_why, missing=missing, edits=edits.list(), outside=edits.outside, restless=restless, once=once,
+                moved={k: n for k, n in moved.items() if not (k in waver and k.startswith(_QUIET))},      # those are in restless
                 opened=sorted(edits.opened), opened_how=edits.opened, risks=risks,
                 expectations=check_expectations(A, N, edits.list(), broken, fixed, missing))
 

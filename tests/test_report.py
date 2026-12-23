@@ -317,3 +317,10 @@ def test_an_unmet_expectation_is_explained_on_short_lines_of_its_own():
     assert any(d.startswith("     note: an earlier scenario") for d in detail), detail
     assert all(len(d) <= 100 and d.startswith("     ") for d in detail), detail
     assert "field11" in " ".join(detail)
+
+
+def test_a_file_this_python_cannot_parse_is_not_said_to_be_outside_functions():
+    r = compare({}, {}, {})
+    r.update(base="a", head="b", unseen=dict(total=0, files={}, untracked=["app/deps.py"], unread=["app/deps.py"], python="3.13"))
+    text = render(r)
+    assert "(3.13) cannot parse the file: app/deps.py" in text and "sits inside" not in text

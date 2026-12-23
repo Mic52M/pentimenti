@@ -2,7 +2,7 @@
 
 In order. Each step has a condition that says when it is done.
 
-**December 16, 2026, maintainer's decision:** step 1 closes with 10 uses without the maintainer's review (no time to assess them). The goal now: a v0 open-source release on GitHub that works without defects. Positioning chosen after the analysis in `docs/MARKET.md`: check what a change claims, by running the old and new version and watching backend effects. The central feature added is `pentimenti.expect`.
+**December 16, 2026, maintainer's decision:** step 1 closes with 10 uses without the maintainer's review (no time to assess them). The goal now: a v0 open-source release on GitHub that works without defects. Positioning: check what a change claims, by running the old and new version and watching backend effects. The central feature added is `pentimenti.expect`.
 
 A **use** is one change examined: a commit, or uncommitted work, whatever the number of scenarios written to examine it.
 

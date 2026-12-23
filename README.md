@@ -1,5 +1,10 @@
 # pentimenti
 
+[![PyPI](https://img.shields.io/pypi/v/pentimenti)](https://pypi.org/project/pentimenti/)
+[![Tests](https://github.com/Mic52M/pentimenti/actions/workflows/test.yml/badge.svg)](https://github.com/Mic52M/pentimenti/actions/workflows/test.yml)
+[![Python](https://img.shields.io/pypi/pyversions/pentimenti)](https://pypi.org/project/pentimenti/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Mic52M/pentimenti/blob/main/LICENSE)
+
 **`git diff` shows which lines changed. `pentimenti` shows what your app does differently.**
 
 It runs the old and the new version of your code on the same scenarios, records what each one does to the outside world, and prints the difference: API responses, database writes, emails, outgoing calls, files.
@@ -31,6 +36,8 @@ NOT OBSERVED
 ```
 
 That is real output, shortened, from [a commit of Mealie](https://github.com/mealie-recipes/mealie/commit/9e5af2b70).
+
+[Why](#why) · [Install](#install) · [Use](#use) · [Pull requests](#on-pull-requests) · [Coding agents](#with-a-coding-agent) · [What it records](#what-it-records) · [How accurate it is](#how-accurate-it-is) · [Limits](#limits)
 
 ## Why
 
@@ -93,6 +100,16 @@ Python 3.10 or newer, on macOS or Linux (Windows is not tested), in the same env
 pip install pentimenti
 ```
 
+Then edit something and run `pentimenti` in the project's folder: it runs your pytest or Django tests on both versions. Most projects need no configuration.
+
+To see it on a small app first, with the example above:
+
+```bash
+git clone https://github.com/Mic52M/pentimenti && cd pentimenti
+python3 -m venv .venv && .venv/bin/pip install . pytest fastapi httpx sqlalchemy
+PYTHON=.venv/bin/python examples/agent-claims/run.sh
+```
+
 ## Use
 
 ```bash
@@ -108,8 +125,10 @@ pentimenti main -- .venv/bin/python -m pytest tests/api    # choose the command
 | `-s FILE` | Run this test file on both versions, even if it is new |
 | `--tests base\|head` | Whose tests to run. Default: the old ones, so that the new code meets the old expectations and an edited test cannot hide a change. The report names the test files the change edits, which therefore did not run. With `head`, new test functions that pass on the old version too are listed: they do not test the change. Under pytest, a new test file that does not import on the old version is listed with the reason, and the other tests are still compared |
 | `--all-tests` | Run every test. By default only the tests that reach the functions the change edits run (see below) |
+| `--confirm` | When something changed, run the new version once more and count only the changes that show again; a note names the others. For apps where threads or concurrent tasks finish in an order of their own. The extra run happens only when there is a change |
 | `--no-cache` | Run the old version again even if its results were kept from an earlier run |
-| `--copy .env` | Copy an ignored file the app needs |
+| `--keep-recordings FOLDER` | Save what the runs recorded in a new folder, which only you can read: it holds what your tests send and receive |
+| `--copy .env` | Copy a file or folder that git ignores and the app needs. When no test can start, the message names the ones left out |
 | `--cwd backend` | The app is in a subfolder |
 | `--json FILE`, `--markdown` | For tools and for pull request comments |
 | `--limit N` | Changes shown per section (default 12); `--json` always holds them all |
@@ -187,13 +206,18 @@ The same method, tried on five commits of a real project, is in [`examples/meali
 
 | | Through |
 |---|---|
-| Responses of your app | Django test client, Starlette/FastAPI `TestClient`, httpx ASGI transport, Werkzeug/Flask client: status, body, redirect target, cookies, the headers that change what a client does (auth, CORS, security, cache), and whether the request carried credentials |
+| Responses of your app | Django test client, Starlette/FastAPI `TestClient`, httpx ASGI transport, Werkzeug/Flask client: status, body, redirect target, cookies, headers (not those derived from the body or that measure time), and whether the request carried credentials |
+| Sessions | What a request leaves in the session: Django, Flask's signed cookie, Starlette's `SessionMiddleware` |
+| Command line | Click and Typer test runners: exit code and output |
 | WebSocket | Starlette/FastAPI `TestClient`: handshake accepted or refused, messages sent back, close code |
 | Database | Django ORM, SQLAlchemy: statements and their values, and whether a rollback undid a write |
-| Outgoing HTTP | httpx, requests, aiohttp, pycurl (`Curl.perform`), urllib.request and http.client: address, query, body, a fingerprint of each request header, status |
+| Outgoing HTTP | httpx, requests, aiohttp, urllib3, pycurl (`Curl.perform`), urllib.request and http.client: address, query, body, a fingerprint of each request header, status |
 | Email | Django (the HTML part too, and attachments by name, type and size), smtplib |
 | Mocked calls | `unittest.mock` |
-| Files and processes | Python audit events: files written, moved and deleted; programs run by `subprocess` or `os.system`, with their arguments and the environment variables the code sets (values of names with `token`, `secret`, `key`, `password` and the like as fingerprints) |
+| Queues, stores, cloud | Celery tasks sent, Redis commands that write (redis-py, sync and async, pipelines), AWS calls (boto3, botocore) |
+| Sockets | Connections the app's own code opens with `socket` or `asyncio.open_connection`: address and what it sends |
+| Files and processes | Python audit events: files written (with their content), moved, deleted, and their permissions; programs run by `subprocess` or `os.system`, with their arguments and the environment variables the code sets (values of names with `token`, `secret`, `key`, `password` and the like as fingerprints) |
+| Logs | What the app's own code logs with `logging`, at the levels that are on; not what libraries log |
 
 ### Risks
 
@@ -208,7 +232,7 @@ The report opens with a verdict line, then lists under "Risks" what changes the 
 
 Hosts, recipients and programs that already differ between two runs of the old version are not counted, nor those of a scenario whose old version failed before reaching them. `--fail-on-risk` turns any of them into a failed job.
 
-## How it stays quiet
+## How accurate it is
 
 A naive comparison is useless: on Healthchecks, 95% of tests "differ" between two runs of *the same* code, because of ids, tokens and times.
 
@@ -216,12 +240,38 @@ A naive comparison is useless: on Healthchecks, 95% of tests "differ" between tw
 2. The old version runs twice, with different seeds. Whatever differs between those two runs is ignored.
 3. The new version runs once and is compared with the first run.
 
-| Same code compared with itself | Scenarios | Effects | False changes |
-|---|---|---|---|
-| [Healthchecks](https://github.com/healthchecks/healthchecks) (Django), whole suite | 1,796 | 46,069 | 0 |
-| [Mealie](https://github.com/mealie-recipes/mealie) (FastAPI), whole suite but e2e | 3,992 | 360,580 | 0 |
+**False changes.** Whole test suites compared with themselves, which must show nothing:
 
-Measured on December 16, 2026, at the latest commit of each project, on one machine. Mealie first showed 38 false changes: tables rebuilt by Alembic list their constraints in an order that varies from run to run, and a zip download holds the time it was made. Both are handled now.
+| App | Scenarios | Effects compared | False changes |
+|---|---|---|---|
+| Healthchecks (Django) | 1,806 | 46,704 | 0 |
+| Baby Buddy (Django) | 580 | 132,055 | 0 |
+| linkding (Django), three times | 1,380 | 40,947 | 0 |
+| Mealie (FastAPI) | 3,992 | 345,443 | 0 |
+| FastAPI template, full stack | 58 | 408 | 0 |
+| CTFd (Flask), in order and in random order | 760 | 181,090 | 0 |
+| HTTPie (command line) | 1,028 | 9,325 | 0 |
+| datasette (ASGI), with `--confirm` | 5,576 | 791,781 | 0 (see [limits](#limits)) |
+
+**Missed changes.** Two measures. In the first, a script alters one effect at a time in what those test suites recorded (a write that is gone, another value, a field missing from a response), and the comparison must say so:
+
+| App | Altered | Reported | Vary by themselves | Silent |
+|---|---|---|---|---|
+| Healthchecks | 2,901 | 2,895 | 5 | 1 |
+| Baby Buddy | 2,989 | 2,961 | 26 | 2 |
+| linkding | 3,344 | 3,343 | 1 | 0 |
+| Mealie | 2,576 | 2,527 | 49 | 0 |
+| FastAPI template | 199 | 197 | 2 | 0 |
+| CTFd | 3,133 | 3,132 | 1 | 0 |
+| HTTPie | 1,292 | 1,275 | 2 | 15 |
+| datasette | 7,960 | 7,854 | 1 | 105 |
+| **Total** | 24,394 | 24,184 | 87 | 123 |
+
+"Vary by themselves" are values that already differ between the two runs of the old version, so there is nothing to compare them with. Of the 123 silent ones, 101 are database reads of datasette that already run more or fewer times by chance, which a note names, and 14 are answers of outside servers, which are listed apart. These recordings are also the ones the last defects were found on: an app never tried may do worse.
+
+The second goes through the whole tool: 136 small edits made at random by a script in three of those apps, one at a time: 112 were reported, 13 fell on lines that no test runs (and the report said so), 2 gave the same value as before. The other 9 were silent; read one by one, they change nothing the tests could see. Of 43 changes written by hand as those a reviewer would want to see, 36 are reported and 7 are among the [limits](#limits).
+
+One machine, December 2026. An app unlike these can still surprise it: [say so](https://github.com/Mic52M/pentimenti/issues/new/choose) if yours does. The log of every defect found, with its cause, is in [`docs/ITERATIONS.md`](https://github.com/Mic52M/pentimenti/blob/main/docs/ITERATIONS.md).
 
 ### Short reports
 
@@ -234,24 +284,50 @@ On Mealie commit 73de46a, which stops creating a placeholder ingredient and step
 
 ## Limits
 
+### Before you run it
+
 - Three runs of your tests, the first time on a base. Use `-s` to keep it fast.
-- When only some tests run, a change seen only by a test that was left out because it does not start the edited function (it reads data an earlier test left, say) is missed. Use `--all-tests` before merging.
-- Only what the scenarios execute. Read the "Not observed" section.
 - Both versions run with the packages installed in your environment, so a change of dependency versions is not observed. The report names the dependency files that changed.
+- If the project is written for a newer Python than the one that runs pentimenti, the files it cannot parse are named, every test runs, and which of their lines ran is not known. Install pentimenti in the project's environment.
 - "Not observed" needs Python 3.12 or newer in the project's environment. Otherwise the report says the section is not available, and why.
-- It cannot tell a bug from an intended change, unless the scenario declares what is intended with `pentimenti.expect`.
-- Pure functions with no outside effect show up only through a failing test.
 - Tested on SQLite and PostgreSQL (psycopg, psycopg2, asyncpg), serial and parallel. MySQL is untested.
 - Tests that call real servers on the internet can get different answers from run to run. When the code sent the same request (address, query, body, and a fingerprint of each header) and only the answer differs, those calls are listed under "Outside servers" and not counted. A change in the answer's body alone is not recognised that way: mock those calls when you can.
+
+### What it cannot see
+
+- When only some tests run, a change seen only by a test that was left out because it does not start the edited function (it reads data an earlier test left, say) is missed. Use `--all-tests` before merging.
+- Only what the scenarios execute. Read the "Not observed" section.
+- It cannot tell a bug from an intended change, unless the scenario declares what is intended with `pentimenti.expect`.
+- Pure functions with no outside effect show up only through a failing test.
 - Database drivers used without an ORM are recorded: sqlite3, psycopg, psycopg2 and asyncpg. With psycopg2, cursors of another class (`DictCursor`, …) are not.
 - A write that a rollback undoes is told from one that stays with Django, SQLAlchemy, sqlite3, asyncpg, and psycopg's `commit()` and `rollback()`. With psycopg2 used directly, and psycopg's `transaction()`, every write counts as kept.
-- On PostgreSQL, rows that a query without `ORDER BY` returns can still come in another order when the program writes from several threads.
-- HTML responses are shown as the text a person reads, without head, scripts and navigation. Binary responses are compared by size, except zip files, which are compared by the names and text of their files.
-- Only a fixed list of response headers is recorded. Cookie values of 16 characters or more are masked (they are session tokens), so only their name and attributes are compared.
 - A streamed response (Flask, with no `Content-Length`) is recorded as far as the test reads it. The body of Django's `StreamingHttpResponse` is not recorded.
 - WebSockets are recorded only through Starlette's test client (not Django Channels).
 - A change that should have happened and did not is invisible, unless the scenario declares it with `pentimenti.expect("change")`.
-- Values learned as random are masked, so a real change in the same value can be missed. A measured duration (a `timedelta`, or a name with `duration`, `elapsed`, `latency`, `took`, `_ms` or `millis`) that moves by less than 1% is ignored, and a `timedelta`, or its text such as `0:00:00.000015`, that moves by less than 10 ms too. Two durations in whole seconds are always compared. The same goes for names made by `tempfile` (`tmp` and 8 letters or digits) and for epoch timestamps in seconds or milliseconds (2020 to 2033), in text and in JSON numbers.
+- Not recorded: what is printed, changes to `os.environ`, waits, exceptions the app handles itself, Django's cache unless it is on Redis, the order of database writes, `loguru` and `structlog`, what is added to an existing file when tests run in parallel (the workers share the app's logs). TLS connections opened by hand show their address, not what they send.
+- HTML responses are shown as the text a person reads, without head, scripts and navigation. Binary data is compared by a fingerprint, except zip files, which are compared by the names and text of their files, and SQLite databases, whose content is not recorded: their queries are.
+
+### What it leaves out so as not to report false changes
+
+- On PostgreSQL, rows that a query without `ORDER BY` returns can still come in another order when the program writes from several threads.
+- Response headers derived from the body or that measure time (`Content-Length`, `ETag`, `Date`, `Vary`, `Server-Timing`, ...) are not recorded. Cookie values of 16 characters or more are masked (they are session tokens), so only their name and attributes are compared.
+- The clock starts at the same instant in every run, but it ticks. A time is a change only when it moves by more than the test took, plus 15 seconds: an expiry of 30 days instead of 1 shows, one of 70 seconds instead of 60 does not. Fourteen digits that make a real date (`20261222115204`, `20261222_115204`) are read as a time.
+- A value that differs between the two runs of the old version is random, and is not compared, except for its length when it moves by more than a fifth. In a page, the lines that hold such a value are left out and the others are compared; in the report it reads `<varies>`. Of a password hash the salt and the digest are left out, not the algorithm and its cost. A value that looks random but is the same in both, such as a price's id or a fixed uuid, is compared.
+- A number in an SQL parameter that is another one at every run in some scenario, and has decimals or a name that says duration or time, is taken for a clock: that parameter of that statement is not compared in any scenario.
+- A measured duration (a `timedelta`, or a name with `duration`, `elapsed`, `latency`, `took`, `_ms` or `millis`, unless it also says `timeout`, `max`, `limit` and the like) that moves by less than 1% is ignored, and a `timedelta`, or its text such as `0:00:00.000015`, that moves by less than 10 ms too. Two durations in whole seconds are always compared.
+- The next three rules hold only where chance decides. When the counts follow the random seed (a test that creates a random number of rows), the new version, which has the seed of the first run, must give the same ones. The report tells the two apart by whether it does so wherever the two runs of the old version differ.
+- A database read that runs more or fewer times by itself (a cache that lasts a second, one connection per thread) in two scenarios or more is not counted when head differs in up to twice as many. A note names those reads and says in how many scenarios they varied. Writes are always counted.
+- When the two runs of the old version show an effect moving by itself from one scenario to the next, as with a thread that no test waits for, the same kind of effect moving that way on the new version is not counted. A note names it.
+- A statement that runs a different number of times in the two runs of the old version may run as many times as in either on the new one.
+- Calls to a server on the same machine that got no connection, when the same call is made again later in the scenario, are left out: how many it takes for a server to be ready is a matter of time. A `GET` repeated with the same answer counts once, if the two runs of the old version already repeated it a different number of times.
+- A key or a certificate in PEM form is masked whole. One that is the same in both runs of the old version is still compared.
+- Numbers in the names of SQL parameters are counted again from 1 in each statement. A new field of a JSON response whose name differs only by a number from fields that vary by themselves is not reported.
+- What is a matter of chance half of the time (how many threads are alive, in what order concurrent calls finish) can come out the same in both runs of the old version and not in the new one, and is then reported. On datasette, whose debug pages list both, that is 1.4 scenarios of 5,576 on average, and 0.6 with `--confirm`.
+- Automatic keys (`id`) shift when an earlier row is added or removed, so when any test inserts more or fewer rows a changed `id` alone is not reported, except in an `INSERT` that gives it.
+
+## Contributing
+
+A case where pentimenti is wrong, a change that did not happen or one it did not see, is the most useful thing you can send: [open an issue](https://github.com/Mic52M/pentimenti/issues/new/choose). [CONTRIBUTING.md](https://github.com/Mic52M/pentimenti/blob/main/CONTRIBUTING.md) says how to work on the code, [SECURITY.md](https://github.com/Mic52M/pentimenti/blob/main/SECURITY.md) what it keeps on disk, and [CHANGELOG.md](https://github.com/Mic52M/pentimenti/blob/main/CHANGELOG.md) what changed.
 
 ## License
 

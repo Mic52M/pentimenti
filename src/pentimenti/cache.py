@@ -43,7 +43,9 @@ def save(k, obj):
     try:
         os.makedirs(d, exist_ok=True)
         tmp = os.path.join(d, f".{k}.{os.getpid()}")
-        with gzip.open(tmp, "wt", encoding="utf8", compresslevel=3) as f:
+        # For this user only: it holds what the tests exchange
+        private = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(private, "wb") as raw, gzip.open(raw, "wt", encoding="utf8", compresslevel=3) as f:
             json.dump(obj, f)
         os.replace(tmp, os.path.join(d, k + ".json.gz"))
         prune(d)
