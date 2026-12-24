@@ -47,6 +47,10 @@ class Versions:
         # realpath: on macOS the temporary folder is behind a symlink, and paths are compared
         self.tmp = os.path.join(os.path.realpath(tempfile.gettempdir()),
                                 "pentimenti-" + hashlib.sha1(os.path.realpath(root).encode()).hexdigest()[:12])
+        # A temporary folder of its own for each run, always at the same path: what one run leaves there (beets, a folder that
+        # its tests share) would change what the next one finds. A short name: a Unix socket's path holds 104 characters,
+        # and on macOS half of them are gone before it.
+        self.temp = os.path.join(os.path.dirname(self.tmp), "pt-" + self.tmp[-8:])
         self._lock = None
         try:
             import fcntl
@@ -63,6 +67,13 @@ class Versions:
         except FileExistsError:
             raise Stop(f"{self.tmp} is left from another run and cannot be removed: remove it and try again")
         self.tree = os.path.join(self.tmp, "tree")
+
+    def empty_temp(self):
+        shutil.rmtree(self.temp, ignore_errors=True)
+        try:
+            os.mkdir(self.temp, 0o700)
+        except FileExistsError:
+            raise Stop(f"{self.temp} is left from another run and cannot be removed: remove it and try again")
 
     def files(self, rev):
         if rev is None:
@@ -115,6 +126,7 @@ class Versions:
     def close(self):
         self.drop()
         shutil.rmtree(self.tmp, ignore_errors=True)
+        shutil.rmtree(self.temp, ignore_errors=True)
         git("worktree", "prune", cwd=self.root, check=False)
         if self._lock:
             try:
@@ -379,11 +391,12 @@ def _left_out(v):
 def run(v, cwd, cmd, out, seed, clock, watch, timeout, verbose, extra=None, allow_empty=False):
     os.makedirs(out)
     where = os.path.join(v.tree, cwd)
+    v.empty_temp()
     path = [INJECT, where] + [p for p in (os.path.join(where, "src"),) if os.path.isdir(p)]
     # Run from inside a test, the tests observed are not themselves in one of its workers
     outer = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_XDIST_", "PYTEST_CURRENT_TEST"))}
     env = {**outer, "PENTIMENTI_OUT": out, "PENTIMENTI_SEED": seed, "PENTIMENTI_CLOCK": str(clock), "PYTHONHASHSEED": "0",
-           "PYTHONDONTWRITEBYTECODE": "1",
+           "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": v.temp,
            "PYTHONPATH": os.pathsep.join(path + [p for p in [os.environ.get("PYTHONPATH")] if p]),
            "PYTEST_PLUGINS": ",".join(p for p in [os.environ.get("PYTEST_PLUGINS"), "pentimenti_pytest"] if p)}
     if watch:
@@ -402,7 +415,7 @@ def run(v, cwd, cmd, out, seed, clock, watch, timeout, verbose, extra=None, allo
     data, clash = {}, 0
     for p in sorted(glob.glob(os.path.join(out, "*.jsonl"))):
         for l in open(p, encoding="utf8"):
-            d = json.loads(l)
+            d = json.loads(l.replace(v.temp, os.path.dirname(v.temp)))     # as if it were the one it stands in for
             clash += d["scenario"] in data
             data[d["scenario"]] = d
     saved = glob.glob(os.path.join(out, "*.lines"))

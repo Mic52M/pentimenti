@@ -3,7 +3,7 @@
 Standard library only, apart from the optional `time_machine`. It must never break the
 program it observes, so every probe swallows its own errors.
 """
-import atexit, gc, importlib, json, os, random, re, sys, threading, time, uuid, zlib
+import atexit, contextvars, gc, importlib, json, os, random, re, sys, threading, time, uuid, zlib
 
 OUT = os.environ["PENTIMENTI_OUT"]
 SEED = os.environ.get("PENTIMENTI_SEED", "1")
@@ -19,6 +19,7 @@ MAX_TEXT = 400_000
 _lock = threading.RLock()
 _current = None
 _tick = time.perf_counter       # kept from here on: a test may put a clock of its own in its place
+_real = time.time() - _tick()   # the machine's own time, which files keep whatever the clock is set to
 _count = 0
 _order = {}
 
@@ -59,13 +60,15 @@ _busy = threading.local()
 
 
 def emit(kind, ident, **fields):
-    """Append one effect to the running scenario, and return its fields as recorded."""
+    """Append one effect to the running scenario, and return its fields as recorded. One from another thread than the
+    test's says which, since the order of what several threads do is a matter of chance."""
     if _current is None or getattr(_busy, "on", False):
         return
     _busy.on = True
     try:
-        _current["effects"].append([kind, str(ident), {k: _plain(v) for k, v in fields.items()}])
-        return _current["effects"][-1][2]
+        fields, here = {k: _plain(v) for k, v in fields.items()}, threading.get_ident()
+        _current["effects"].append([kind, str(ident), fields] + ([here] if here != _current["thread"] else []))
+        return fields
     except Exception:
         pass
     finally:
@@ -204,7 +207,8 @@ def begin(name, expect=None):
     _seed(name)
     _writes.clear()
     _teardown(False)
-    _current = {"scenario": name, "effects": [], "ok": True, "error": "", "at": time.time(), "took": _tick()}
+    _current = {"scenario": name, "effects": [], "ok": True, "error": "", "at": time.time(), "real": round(_real + _tick(), 2), "took": _tick(),
+                "thread": threading.get_ident()}
     if expect:
         _current["expect"] = expect
     return True
@@ -217,6 +221,7 @@ def end(ok=True, error=""):
     if cur is None:
         return
     cur.pop("files", None)
+    cur.pop("thread")
     for settle in cur.pop("late", ()):
         try:
             settle()
@@ -567,9 +572,21 @@ def _passing(rows, effect):
             pass
 
 
-def _sql_call(sql, a, k, names, many):
+def _given(a, k):
+    """The arguments with the statement first, when it was given by the name its driver has for it."""
+    if not a:
+        for name in ("query", "command", "operation"):
+            if name in k:
+                return (k[name],), {n: v for n, v in k.items() if n != name}
+    return a, k
+
+
+_PARAMS = ("params", "param_list", "params_seq", "seq_params", "vars", "vars_list", "args")
+
+
+def _sql_call(sql, a, k, many):
     """Record a statement given its arguments, and return them as they are to be handed on."""
-    name = 0 if a else next((n for n in names if n in k), None)
+    name = 0 if a else next((n for n in _PARAMS if n in k), None)
     params = a[0] if a else k.get(name)
     if not many or name is None or hasattr(params, "__len__") or not hasattr(params, "__iter__"):
         return a, k, _sql(sql, params, many)
@@ -667,6 +684,15 @@ def _django_pg(self):
     db = self.db
     if db.vendor == "postgresql":
         _pin_sequences(db.connection, db.settings_dict.get("NAME") or db.alias)
+    elif db.vendor == "mysql":
+        _never_back()
+
+
+def _never_back():
+    """Says that the scenario uses a database whose automatic ids do not go back with a rollback, and cannot be pinned:
+    MySQL sets them with ALTER TABLE only, which commits the transaction the test is in."""
+    if _current is not None:
+        _current["ids_grow"] = True
 
 
 def p_django_db(m):
@@ -676,7 +702,7 @@ def p_django_db(m):
         def wrapper(self, sql, *a, _orig=orig, _many=many, **k):
             try:
                 _django_pg(self)
-                a, k, effect = _sql_call(sql, a, k, ("params", "param_list"), _many)
+                a, k, effect = _sql_call(sql, a, k, _many)
                 spans, _spans.seen = getattr(_spans, "seen", None), []
                 if spans and effect is not None:
                     effect["spans"] = spans
@@ -744,6 +770,8 @@ def p_sqlalchemy(m):
     def before(conn, cur, sql, params, ctx, many):
         if conn.dialect.name == "postgresql":
             _pin_sequences(conn.connection.dbapi_connection, str(conn.engine.url.database))
+        elif conn.dialect.name in ("mysql", "mariadb"):
+            _never_back()
         _track(conn.connection.dbapi_connection, _sql(sql, params, many), sql)     # savepoints are statements too
         _orm.on = True
 
@@ -768,22 +796,36 @@ def p_sqlalchemy(m):
     on("rollback", _rolled_back)
 
 
+def _setup():
+    """Whether SQLAlchemy itself is asking: what the app runs through it is recorded before it gets to the driver, so what
+    it hands to a driver by its own is about a new connection (`SELECT VERSION()`, `SET NAMES`)."""
+    return "/sqlalchemy/" in sys._getframe(2).f_code.co_filename.replace(os.sep, "/")
+
+
+def _text(sql, conn=None):
+    if isinstance(sql, (bytes, bytearray)):
+        return bytes(sql).decode("utf8", "replace")
+    return sql if isinstance(sql, str) else sql.as_string(conn) if hasattr(sql, "as_string") else repr(sql)
+
+
 def _raw_sync(owner, name, many, pin=None):
     """Record a driver's own execute, unless an ORM that is recorded already called it."""
     orig = getattr(owner, name)
 
     @_unseen
-    def wrapper(self, sql, *a, **k):
-        if _raw() and not getattr(_busy, "on", False):
+    def wrapper(self, *a, **k):
+        a, k = _given(a, k)
+        if a and _raw() and not getattr(_busy, "on", False) and not _setup():
             try:
                 if pin:
                     pin(self)
-                text = sql if isinstance(sql, str) else getattr(sql, "as_string", lambda c: repr(sql))(self)
-                a, k, effect = _sql_call(text, a, k, ("params", "params_seq", "vars", "vars_list"), many)
+                text = _text(a[0], self)
+                rest, k, effect = _sql_call(text, a[1:], k, many)
+                a = (a[0], *rest)
                 _track(self.connection, effect, text)
             except Exception:
                 pass
-        return orig(self, sql, *a, **k)
+        return orig(self, *a, **k)
 
     wrapper.__name__, wrapper.__wrapped__ = name, orig
     setattr(owner, name, wrapper)
@@ -804,17 +846,19 @@ def p_psycopg(m):
                 continue
             orig = getattr(cls, name)
 
-            async def wrapper(self, sql, *a, _orig=orig, _many=name == "executemany", **k):
-                if _raw() and not getattr(_busy, "on", False):
+            async def wrapper(self, *a, _orig=orig, _many=name == "executemany", **k):
+                a, k = _given(a, k)
+                if a and _raw() and not getattr(_busy, "on", False):
                     try:
                         conn = self.connection
                         await _pin_sequences_async(lambda s: conn.execute(s), conn.info.dbname)
-                        text = sql if isinstance(sql, str) else sql.as_string(conn)
-                        a, k, effect = _sql_call(text, a, k, ("params", "params_seq"), _many)
+                        text = _text(a[0], conn)
+                        rest, k, effect = _sql_call(text, a[1:], k, _many)
+                        a = (a[0], *rest)
                         _track(conn, effect, text)
                     except Exception:
                         pass
-                return await _orig(self, sql, *a, **k)
+                return await _orig(self, *a, **k)
 
             wrapper.__name__, wrapper.__wrapped__ = name, orig
             setattr(cls, name, wrapper)
@@ -869,6 +913,149 @@ def p_psycopg2(m):
     m.connect = connect
 
 
+def p_psycopg2_extras(m):
+    """The cursors that return rows as dictionaries or named tuples: `cursor_factory` asks for them by class."""
+    for cls in (m.DictCursor, m.RealDictCursor, m.NamedTupleCursor):
+        _raw_sync(cls, "execute", False, lambda cur: _pin_sequences(cur.connection, cur.connection.info.dbname))
+        _raw_sync(cls, "executemany", True, lambda cur: _pin_sequences(cur.connection, cur.connection.info.dbname))
+
+
+# ------------------------------------------------------------ MySQL and MariaDB
+# These drivers are written in Python, and their executemany calls execute: that is one statement.
+_inside = contextvars.ContextVar("pentimenti_inside", default=0)
+_begun = set()          # connections whose transaction was opened by begin()
+_ddl = re.compile(r"\s*(?:CREATE|ALTER|DROP|TRUNCATE|RENAME)\b(?!\s+TEMPORARY\b)", re.I)
+
+
+def _is_async(f):
+    return bool(getattr(getattr(f, "__code__", None), "co_flags", 0) & 0x80)
+
+
+def _my_conn(cur):
+    conn = getattr(cur, "connection", None) or cur._connection
+    return getattr(conn.commit, "__self__", conn)       # mysql.connector gives its cursors a weak reference
+
+
+def _my_open(conn):
+    """Whether there is a transaction to undo: with autocommit on, a rollback undoes nothing."""
+    status = getattr(conn, "server_status", None)
+    if isinstance(status, int):
+        return bool(status & 1)
+    for name in ("get_transaction_status", "in_transaction"):
+        x = getattr(conn, name, None)
+        if x is not None:
+            return bool(x() if callable(x) else x)
+    return id(conn) in _begun or not conn.get_autocommit()
+
+
+def _my_note(cur, a, k, many):
+    try:
+        text = _text(a[0])
+        rest, k, effect = _sql_call(text, a[1:], k, many)
+        conn = _my_conn(cur)
+        if _ddl.match(text):
+            _committed(conn)        # MySQL commits before it
+        _never_back()
+        _track(conn, effect, text)
+        return (a[0], *rest), k
+    except Exception:
+        return a, k
+
+
+def _my_cursor(cls):
+    for name in ("execute", "executemany"):
+        if name not in vars(cls):
+            continue
+        orig = getattr(cls, name)
+        ours = lambda self, a: a and _raw() and _inside.get() != id(self) and not getattr(_busy, "on", False)
+
+        if _is_async(orig):
+            async def wrapper(self, *a, _orig=orig, _many=name == "executemany", **k):
+                a, k = _given(a, k)
+                if _setup() or not ours(self, a):
+                    return await _orig(self, *a, **k)
+                a, k = _my_note(self, a, k, _many)
+                was = _inside.set(id(self))
+                try:
+                    return await _orig(self, *a, **k)
+                finally:
+                    _inside.reset(was)
+        else:
+            @_unseen
+            def wrapper(self, *a, _orig=orig, _many=name == "executemany", **k):
+                a, k = _given(a, k)
+                if _setup() or not ours(self, a):
+                    return _orig(self, *a, **k)
+                a, k = _my_note(self, a, k, _many)
+                was = _inside.set(id(self))
+                try:
+                    return _orig(self, *a, **k)
+                finally:
+                    _inside.reset(was)
+
+        wrapper.__name__, wrapper.__wrapped__ = name, orig
+        setattr(cls, name, wrapper)
+
+
+def _my_connection(cls):
+    def begin(self, *a, **k):
+        _committed(self)
+        _begun.add(id(self))
+
+    def commit(r, self, *a, **k):
+        _committed(self)
+        _begun.discard(id(self))
+
+    def before(self, *a, **k):
+        self.__dict__["_pentimenti_open"] = _my_open(self)
+
+    def rollback(r, self, *a, **k):
+        _begun.discard(id(self))
+        if self.__dict__.pop("_pentimenti_open", False):
+            _rolled_back(self)
+
+    begins = "begin" if hasattr(cls, "begin") else "start_transaction"
+    if _is_async(cls.commit):
+        _wrap_async(cls, begins, lambda r, self, *a, **k: begin(self))
+        _wrap_async(cls, "commit", commit)
+        orig = cls.rollback
+
+        async def wrapper(self):
+            try:
+                was = _my_open(self)
+            except Exception:
+                was = False
+            r = await orig(self)
+            if was:
+                _rolled_back(self)
+            return r
+
+        wrapper.__name__, wrapper.__wrapped__ = "rollback", orig
+        cls.rollback = wrapper
+    else:
+        _wrap(cls, begins, before=begin)
+        _wrap(cls, "commit", after=commit)
+        _wrap(cls, "rollback", before=before, after=rollback)
+
+
+def p_mysql_cursors(m):
+    """pymysql, mysqlclient (MySQLdb), aiomysql."""
+    _my_cursor(getattr(m, "BaseCursor", None) or m.Cursor)
+
+
+def p_mysql_connections(m):
+    _my_connection(m.Connection)
+
+
+def p_mysql_connector(m):
+    for name in ("MySQLCursor", "MySQLCursorPrepared", "CMySQLCursor", "CMySQLCursorPrepared"):
+        if name in vars(m) and vars(m)[name].__module__ == m.__name__:
+            _my_cursor(vars(m)[name])
+    for name in ("MySQLConnection", "CMySQLConnection"):
+        if name in vars(m) and vars(m)[name].__module__ == m.__name__:
+            _my_connection(vars(m)[name])
+
+
 def p_asyncpg(m):
     C = m.Connection
     for name, many in (("execute", False), ("executemany", True), ("fetch", False), ("fetchrow", False), ("fetchval", False)):
@@ -876,19 +1063,21 @@ def p_asyncpg(m):
             continue
         orig = getattr(C, name)
 
-        async def wrapper(self, sql, *a, _orig=orig, _many=many, **k):
-            if _raw() and not getattr(_busy, "on", False):
+        async def wrapper(self, *a, _orig=orig, _many=many, **k):
+            a, k = _given(a, k)
+            if a and _raw() and not getattr(_busy, "on", False):
                 try:
                     db = self._params.database if hasattr(self, "_params") else "asyncpg"
                     await _pin_sequences_async(lambda s: _execute(self, s), db)
                     if _many:
-                        a, k, effect = _sql_call(sql, a, k, ("args",), True)
+                        rest, k, effect = _sql_call(a[0], a[1:], k, True)
+                        a = (a[0], *rest)
                     else:
-                        effect = _sql(sql, list(a))
-                    _track(self, effect, sql)
+                        effect = _sql(a[0], list(a[1:]))
+                    _track(self, effect, a[0])
                 except Exception:
                     pass
-            return await _orig(self, sql, *a, **k)
+            return await _orig(self, *a, **k)
 
         wrapper.__name__, wrapper.__wrapped__ = name, orig
         setattr(C, name, wrapper)
@@ -1296,8 +1485,8 @@ def p_aiohttp(m):
         emit("http", f"{method.upper()} {u.hostname}{u.path or '/'}", query=query, status=status, body=body,
              headers=_sent(headers))
 
-    _wrap_async(m.ClientSession, "_request", lambda r, self, method, url, **k: call(self, method, url, k, r.status),
-                lambda exc, self, method, url, **k: call(self, method, url, k, _raised(exc)))
+    _wrap_async(m.ClientSession, "_request", lambda r, self, method, str_or_url, **k: call(self, method, str_or_url, k, r.status),
+                lambda exc, self, method, str_or_url, **k: call(self, method, str_or_url, k, _raised(exc)))
 
 
 def p_pycurl(m):
@@ -1384,8 +1573,8 @@ def _smtp_email(frm, to, msg):
 
 
 def p_smtplib(m):
-    _wrap(m.SMTP, "sendmail", before=lambda self, frm, to, msg, *a, **k: emit(
-        "email", "email", **_smtp_email(frm, to, msg)))
+    _wrap(m.SMTP, "sendmail", before=lambda self, from_addr, to_addrs, msg, *a, **k: emit(
+        "email", "email", **_smtp_email(from_addr, to_addrs, msg)))
 
 
 def p_django_sessions(m):
@@ -1476,8 +1665,8 @@ def p_botocore(m):
         import io
         return v.getvalue() if isinstance(v, io.BytesIO) else v
 
-    def before(self, operation, params):
-        emit("aws", f"{self.meta.service_model.service_name} {operation}", **{f"{k}": body(v) for k, v in dict(params).items()})
+    def before(self, operation_name, api_params):
+        emit("aws", f"{self.meta.service_model.service_name} {operation_name}", **{f"{k}": body(v) for k, v in dict(api_params).items()})
 
     _wrap(m.BaseClient, "_make_api_call", before=before)
 
@@ -1521,7 +1710,8 @@ def p_click(m):
     if any(c.__module__ == "click.testing" for c in m.CliRunner.__mro__[1:]):
         return
 
-    def after(r, self, cli, args=None, *a, **k):
+    def after(r, self, *a, **k):
+        cli, args = [*a[:2], *(k[n] for n in ("cli", "app", "args") if n in k), None][:2]       # Typer calls it `app`
         words = args.split() if isinstance(args, str) else [str(x) for x in args or ()]
         if not hasattr(cli, "name") and hasattr(m, "_get_command"):
             cli = m._get_command(cli)       # a Typer app: the command made from it has the name
@@ -1784,6 +1974,17 @@ PROBES = {
     "unittest.suite": p_unittest_suite,
     "psycopg": p_psycopg,
     "psycopg2": p_psycopg2,
+    "psycopg2.extras": p_psycopg2_extras,
+    "pymysql.cursors": p_mysql_cursors,
+    "pymysql.connections": p_mysql_connections,
+    "MySQLdb.cursors": p_mysql_cursors,
+    "MySQLdb.connections": p_mysql_connections,
+    "aiomysql.cursors": p_mysql_cursors,
+    "aiomysql.connection": p_mysql_connections,
+    "mysql.connector.cursor": p_mysql_connector,
+    "mysql.connector.connection": p_mysql_connector,
+    "mysql.connector.cursor_cext": p_mysql_connector,
+    "mysql.connector.connection_cext": p_mysql_connector,
     "asyncpg.connection": p_asyncpg,
     "sqlite3": p_sqlite3,
     "tempfile": p_tempfile,

@@ -273,3 +273,49 @@ def test_the_same_program_does_the_same_when_recorded(tmp_path, case):
     port = lambda t: re.sub(r"/tmp/tmp\w+|0x[0-9a-f]+", "", t)
     assert port(said[0]) == port(said[1])
     assert len(said[0].splitlines()) > 4 and "Traceback (most recent call last):\n  File \"<string>\"" not in said[0], said[0]
+
+
+NAMES = """
+import gc, importlib, inspect, types
+import pentimenti_recorder as r
+for name in r.PROBES:
+    try:
+        importlib.import_module(name)
+    except Exception:
+        pass
+seen, wrong = 0, []
+
+def check(what, f, orig, skip):
+    c = f.__code__
+    try:
+        theirs = list(inspect.signature(orig).parameters.values())
+    except (TypeError, ValueError):     # written in C: any name may be its own
+        theirs = None
+    for i, name in enumerate(c.co_varnames[skip:c.co_argcount]):
+        if name == "self" or name.startswith("_") or theirs and i < len(theirs) and theirs[i].kind == 0:
+            continue
+        if not theirs or i >= len(theirs) or theirs[i].name != name:
+            wrong.append((what, getattr(orig, "__module__", ""), getattr(orig, "__qualname__", repr(orig)), name))
+
+for f in [o for o in gc.get_objects() if type(o) is types.FunctionType and o.__globals__ is r.__dict__]:
+    orig = f.__dict__.get("__wrapped__")
+    if orig is not None:
+        seen += 1
+        check("raises", f, orig, 0)
+        hooks = dict(zip(f.__code__.co_freevars, f.__closure__ or ())) if f.__qualname__.startswith("_wrap") else {}
+        for hook in ("before", "after", "failed"):
+            h = hooks.get(hook) and hooks[hook].cell_contents
+            if type(h) is types.FunctionType:
+                check("goes unrecorded", h, orig, hook != "before")
+print(seen, wrong)
+"""
+
+
+def test_every_argument_can_be_given_by_name(tmp_path):
+    """A wrapper whose argument has another name than the original's raises a TypeError when an app gives it by name, as in
+    psycopg's `execute(query=...)`; a hook that does loses the effect, as with `sendmail(from_addr=...)`."""
+    env = dict(os.environ, PENTIMENTI_OUT=str(tmp_path), PYTHONPATH=os.path.abspath(INJECT))
+    r = subprocess.run([sys.executable, "-c", NAMES], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    seen, wrong = r.stdout.strip().split("\n")[-1].split(" ", 1)
+    assert int(seen) > 40 and wrong == "[]", r.stdout

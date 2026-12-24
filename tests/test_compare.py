@@ -1294,3 +1294,106 @@ def test_a_random_price_is_not_a_clock():
     assert [(e.title, e.before, e.after, e.scenarios) for e in r["edits"]] == [("INSERT items: price has a new value", "20.0", "25.0", {"t3"})]
     # an elapsed time is another one at every run, and may be the same twice by chance
     assert not compare(one("0.31", "0.05", "0.1"), one("0.18", "0.77", "0.1"), one("0.22", "0.41", "0.2"))["edits"]
+
+
+def _mixed(*effects):
+    return {"t": {"scenario": "t", "ok": True, "error": "", "effects": [list(e) for e in effects]}}
+
+
+def test_the_order_of_what_several_threads_do_is_not_compared():
+    """beets measures four files at once: which ffmpeg starts first was the same in both base runs by chance, and not on head."""
+    call = lambda name, *thread: ("process", "ffmpeg", {"argv": ["ffmpeg", "-i", name]}, *thread)
+    base = _mixed(call("a", 1), call("b", 2), call("c", 1))
+    assert not compare(base, base, _mixed(call("c", 2), call("a", 1), call("b", 1)))["edits"]
+    r = compare(base, base, _mixed(call("c", 2), call("a", 1), call("d", 1)))
+    assert [(e.before, e.after) for e in r["edits"]] == [("b", "d")]
+    alone = _mixed(call("a"), call("b"))                # one thread: the order is the code's
+    assert compare(alone, alone, _mixed(call("b"), call("a")))["edits"]
+
+
+def test_a_loop_against_the_clock_is_compared_by_what_it_does():
+    """beets asks a server until a time is over, and its test replaces the wait: 1,230, 870 and 640 times by the machine's speed."""
+    poll = lambda n, *more: _mixed(*[("mock", "sleep", {"args": ["5"]})] * n, *more)
+    done = ("mock", "done", {"args": []})
+    assert not compare(poll(123, done), poll(87, done), poll(64, done))["edits"]
+    assert not compare(poll(123, done), poll(87, done), poll(310, done))["edits"]
+    assert [e.title for e in compare(poll(123, done), poll(87, done), poll(64))["edits"]] == ["done no longer happens"]
+    assert [e.title for e in compare(poll(123, done), poll(87, done), poll(0, done))["edits"]] == ["sleep no longer happens"]
+    ask = lambda n, who: _mixed(*[("http", "GET plex.tv/pins", {"status": 200, "headers": {"id": who}})] * n)
+    assert not compare(ask(123, "a"), ask(87, "b"), ask(310, "a"))["edits"]          # a random name of the client's
+    assert compare(poll(20), poll(20), poll(19))["edits"]            # the same number twice is the code's
+    assert compare(poll(3), poll(2), poll(1))["edits"]
+
+
+def test_a_timer_is_told_a_measure():
+    """Kinto tells StatsD how long a view took: 0.001 in both base runs and 0.002 on head."""
+    told = lambda name, v: _mixed(("mock", f"StatsDService().{name}", {"args": ["view"], "value": v}))
+    assert not compare(told("timer", 0.001), told("timer", 0.001), told("timer", 0.002))["edits"]
+    assert compare(told("timer", 0.001), told("timer", 0.001), told("timer", 0.5))["edits"]
+    assert compare(told("timer", 1), told("timer", 1), told("timer", 2))["edits"]
+    assert compare(told("gauge", 0.001), told("gauge", 0.001), told("gauge", 0.002))["edits"]
+
+
+def test_a_connection_that_was_refused_is_not_one_that_was_lost():
+    """Radicale's server hangs up on a client without a certificate: a reset, a broken pipe or an SSL error by chance. The
+    reset was taken for a server not ready yet and left out, so the SSL error of head looked like one more call."""
+    call = lambda s: ("http", "GET 127.0.0.1/", {"status": s})
+    run = lambda s: _mixed(call("raised ConnectionRefusedError"), call(302), call(s), call(302))
+    reset, pipe, ssl = (run(f"raised {n}") for n in ("ConnectionResetError", "BrokenPipeError", "SSLError"))
+    assert not compare(reset, ssl, ssl)["edits"]
+    assert not compare(reset, reset, pipe)["edits"]
+    assert compare(reset, reset, run(302))["edits"]
+
+
+def test_a_date_by_the_machine_s_own_clock():
+    """The date of a file is the real one also when the clock is pinned: beets writes it in its database, and head runs minutes
+    after the base."""
+    def run(real, at, mtime):
+        d = _mixed(("sql", "INSERT", {"text": "INSERT INTO items (mtime) VALUES (?)", "params": [str(mtime)], "many": False}))
+        d["t"].update(at=at, real=real, took=0.1)
+        return d
+    a, b = run(1798114630, 1798119535, 1798114630), run(1798114700, 1798119545, 1798114700)
+    assert not compare(a, b, run(1798114900, 1798119535, 1798114900))["edits"]
+    assert compare(a, b, run(1798114900, 1798119535, 1798114900 + 86400))["edits"]
+    # a time by the pinned clock is not excused by when head ran
+    a, b = run(1798114630, 1798119535, 1798119535), run(1798114700, 1798119545, 1798119545)
+    assert not compare(a, b, run(1798114900, 1798119535, 1798119535))["edits"]
+    assert compare(a, b, run(1798114900, 1798119535, 1798119535 + 270))["edits"]
+
+
+def test_the_order_of_the_same_lines_of_log_is_not_compared():
+    """beets goes through a set of classes, which lie in it by their address in memory, and logs a line for each."""
+    log = lambda *lines: _mixed(*[("log", "debug beets.fetchart", {"message": m}) for m in lines])
+    assert not compare(log("lastfm: off", "google: off"), log("lastfm: off", "google: off"), log("google: off", "lastfm: off"))["edits"]
+    assert compare(log("lastfm: off", "google: off"), log("lastfm: off", "google: off"), log("google: off", "itunes: off"))["edits"]
+
+
+def test_ids_that_moved_on_mysql():
+    """MySQL's automatic ids do not go back with a rollback: a row more in one test moves those of every later test."""
+    def run(rows, id, grow=True, status="up"):
+        ins = ("sql", "INSERT", {"text": "INSERT INTO `flip` (`status`) VALUES (%s)", "params": ["up"], "many": False})
+        what = [("mock", "notify", {"args": [f"<Flip: Flip object ({id})>"]}),
+                ("sql", "SELECT", {"text": "SELECT `a` FROM `flip` WHERE `flip`.`id` = %s LIMIT 21", "params": [str(id)], "many": False}),
+                ("sql", "INSERT", {"text": "INSERT INTO `sent` (`flip_id`, `status`) VALUES (%s, %s)", "params": [str(id), status], "many": False})]
+        out = {"first": _mixed(*[ins] * rows)["t"], "then": _mixed(*what)["t"]}
+        for k, d in out.items():
+            d.update(scenario=k, ids_grow=grow)
+        return out
+    changed = lambda n: {s for e in compare(run(1, 95), run(1, 95), n)["edits"] for s in e.scenarios}
+    assert changed(run(3, 97)) == {"first"}
+    assert changed(run(3, 98)) == {"first", "then"}         # two rows more do not move an id by three
+    assert changed(run(3, 94)) == {"first", "then"}
+    assert changed(run(1, 96)) == {"then"}
+    assert changed(run(3, 97, status="down")) == {"first", "then"}
+    same = run(1, 95, grow=False)
+    assert "then" in {s for e in compare(same, same, run(3, 97, grow=False))["edits"] for s in e.scenarios}
+
+
+def test_a_time_that_is_the_same_as_before_did_not_change():
+    """Healthchecks shows the next five minutes: the second base run fell in the following ones."""
+    def run(real, at, shown):
+        d = _mixed(("mock", "show", {"args": [shown]}))
+        d["t"].update(at=at, real=real, took=0.1)
+        return d
+    first = run(1000, 1798110000, "2026-12-24T11:05:00+00:00")
+    assert not compare(first, run(1300, 1798110010, "2026-12-24T11:10:00+00:00"), run(1600, 1798110000, "2026-12-24T11:05:00+00:00"))["edits"]

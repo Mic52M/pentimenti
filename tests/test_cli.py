@@ -690,3 +690,21 @@ def test_confirm_runs_head_again_only_when_something_changed(repo, tmp_path_fact
                    + app.read_text().replace("price * 2", "price + FIRST"))
     code, out, err = pentimenti("--confirm", "--fail-on-change")
     assert code == 0 and "No change observed" in out and "1 change not counted" in out, out
+
+
+def test_each_run_has_a_temporary_folder_of_its_own(tmp_path):
+    """What the run before left in /tmp was there for the next: beets has a folder there that its tests make and remove."""
+    g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "app.py").write_text("import os, tempfile\ndef go():\n    d = os.path.join(tempfile.gettempdir(), 'pentimenti-test-shared')\n"
+                                     "    new = not os.path.isdir(d)\n    os.makedirs(d, exist_ok=True)\n    return new, d\n")
+    (tmp_path / "test_app.py").write_text("import app\ndef test_go():\n    new, d = app.go()\n    assert new\n    open(d + '/x.txt', 'w').write(d)\n")
+    g("init", "-q"), g("add", "."), g("commit", "-qm", "1")
+    r = subprocess.run([sys.executable, "-m", "pentimenti", "HEAD", "HEAD", "--all-tests", "--no-cache", "--keep-recordings", str(tmp_path / "kept")],
+                       cwd=tmp_path, capture_output=True, text=True)
+    assert "No change observed in 1 scenario" in r.stdout and "fail on both" not in r.stdout, r.stdout
+    kept = (tmp_path / "kept" / "run0" / "all.jsonl").read_text()
+    import os
+    import tempfile
+    base = os.path.realpath(tempfile.gettempdir())
+    assert f"{base}/pentimenti-test-shared" in kept             # in the recording it is the folder it stands in for
+    assert not os.path.exists(f"{base}/pentimenti-test-shared")

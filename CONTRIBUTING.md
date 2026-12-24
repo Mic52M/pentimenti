@@ -10,11 +10,13 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/python -m pytest -q -n 4
 ```
 
-`pycurl` and `psycopg2` may need the headers of libcurl and PostgreSQL if there is no ready-made package for your system. The PostgreSQL tests are skipped unless you point them to a server where they may create databases:
+`pycurl` and `psycopg2` may need the headers of libcurl and PostgreSQL if there is no ready-made package for your system. The PostgreSQL and MySQL tests are skipped unless you point them to a server, where the first may create databases:
 
 ```bash
 docker run -d -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:17
-PENTIMENTI_TEST_PG=postgresql://postgres:pw@localhost:5432 .venv/bin/python -m pytest -q
+docker run -d -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=test -p 3306:3306 mysql:8.4
+PENTIMENTI_TEST_PG=postgresql://postgres:pw@localhost:5432 PENTIMENTI_TEST_MYSQL=mysql://root:pw@127.0.0.1/test \
+    .venv/bin/python -m pytest -q
 ```
 
 ## Where things are

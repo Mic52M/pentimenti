@@ -10,7 +10,7 @@ Read `docs/CONTEXT.md` before proposing new directions or features: it says what
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # on macOS inside iCloud: venv in ~/.venvs/pentimenti, .venv is a link
-.venv/bin/python -m pytest -q          # 388 tests; add -n 4 to run them in parallel (PostgreSQL tests run with PENTIMENTI_TEST_PG)
+.venv/bin/python -m pytest -q          # 413 tests; add -n 4 to run them in parallel (PostgreSQL and MySQL tests run with PENTIMENTI_TEST_PG and PENTIMENTI_TEST_MYSQL)
 .venv/bin/pentimenti HEAD HEAD            # noise check: must say "No change observed"
 .venv/bin/python tools/small_changes.py   # 43 small changes, one app each: exits with 1 if one outside the known limits goes unreported
 .venv/bin/python tools/missed_changes.py CLONE OUT.jsonl --path PACKAGE -- TEST COMMAND   # random edits in a real app, in a clone made for it

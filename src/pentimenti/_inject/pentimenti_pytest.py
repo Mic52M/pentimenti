@@ -40,11 +40,28 @@ def pytest_collection_modifyitems(config, items):
 def pytest_xdist_make_scheduler(config, log):
     """The same tests on the same worker, in the same order, in every run. pytest-xdist hands tests to
     whichever worker is free, so what a test finds left by the ones before it would change from run to run."""
-    if config.getvalue("dist") not in ("load", "loadfile", "loadscope", "worksteal"):
+    if config.getvalue("dist") not in ("load", "loadfile", "loadscope", "loadgroup", "worksteal"):
         return None
     from xdist.scheduler import EachScheduling
 
+    by_group = config.getvalue("dist") == "loadgroup"
+
     class Fixed(EachScheduling):
+        groups = None
+
+        def add_node_collection(self, node, collection, group_names=None):
+            self.groups = self.groups or group_names
+            return super().add_node_collection(node, collection)
+
+        def unit(self, i, nodeid):
+            """What must stay on one worker: a file, or with loadgroup the group a test names. Older versions of
+            pytest-xdist put it at the end of the test's id."""
+            if by_group and self.groups and self.groups[i] is not None:
+                return "@" + self.groups[i]
+            if by_group and nodeid.rfind("@") > nodeid.rfind("]"):
+                return nodeid[nodeid.rfind("@"):]
+            return nodeid.split("::", 1)[0]
+
         def schedule(self):
             assert self.collection_is_completed
             fresh = [n for n in self.node2pending if n not in self._started and not self.node2pending[n]]
@@ -53,9 +70,9 @@ def pytest_xdist_make_scheduler(config, log):
                 collection = self.node2collection[fresh[0]]
                 files = {}
                 for i, nodeid in enumerate(collection):
-                    files.setdefault(nodeid.split("::", 1)[0], []).append(i)
+                    files.setdefault(self.unit(i, nodeid), []).append(i)
                 load = {n: [] for n in fresh}
-                for indices in files.values():          # each file, whole, to the least loaded worker
+                for indices in files.values():          # each file or group, whole, to the least loaded worker
                     target = min(fresh, key=lambda n: (len(load[n]), fresh.index(n)))
                     load[target].extend(indices)
                 for n in fresh:

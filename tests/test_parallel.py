@@ -15,14 +15,14 @@ TEST = ("import json, os, time\n"
         "        json.dump([os.environ.get('PYTEST_XDIST_WORKER'), time.time()], f)\n")
 
 
-def run(tmp_path, n):
+def run(tmp_path, n, *args):
     notes = tmp_path / f"notes{n}"
     out = tmp_path / f"out{n}"
     notes.mkdir(), out.mkdir()
     clock = int(time.time()) // 86400 * 86400 + 36000
     env = dict(os.environ, PENTIMENTI_OUT=str(out), PENTIMENTI_CLOCK=str(clock), PYTHONPATH=os.path.abspath(INJECT),
                PYTEST_PLUGINS="pentimenti_pytest", NOTES=str(notes))
-    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-W", "error", "-n", "2", "."], cwd=tmp_path,
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-W", "error", "-n", "2", *args, "."], cwd=tmp_path,
                        env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     return {f: json.load(open(notes / f)) for f in os.listdir(notes)}, clock
@@ -44,6 +44,17 @@ def test_each_file_runs_whole_on_one_worker_and_every_run_alike(tmp_path):
     assert starts == sorted(starts), list(zip(order, starts))
     assert abs(starts[-1] - (clock + 5 * 20)) < 5, (starts[-1], clock)
 
+
+
+def test_groups_stay_together_and_every_run_is_alike(tmp_path):
+    """Kinto runs with `--dist=loadgroup`, which was left to pytest-xdist: 25 false changes in 20 scenarios."""
+    for f in range(4):
+        (tmp_path / f"test_f{f}.py").write_text("import pytest\n" + TEST + "@pytest.mark.xdist_group('db')\n" + f"def test_db():\n    _note('db-{f}')\n"
+                                                + "".join(f"def test_{t}():\n    time.sleep(.01 * ({f} + {t}) % .03)\n    _note('f{f}-{t}')\n" for t in range(5)))
+    first, _ = run(tmp_path, 1, "--dist=loadgroup")
+    second, _ = run(tmp_path, 2, "--dist=loadgroup")
+    assert len(first) == 24 and len({w for k, (w, _) in first.items() if k.startswith("db-")}) == 1
+    assert {k: w for k, (w, _) in first.items()} == {k: w for k, (w, _) in second.items()}
 
 def test_a_result_without_lists_still_tells_which_tests_failed(tmp_path):
     """Django's parallel runner gives workers a result whose failures and errors are stand-ins with no length."""

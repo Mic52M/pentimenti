@@ -27,7 +27,8 @@ def pentimenti(tmp_path, *args):
 
 
 def record(tmp_path, code, notes=None):
-    """The effects one pytest run records for test_app.py, with the recorder injected as pentimenti does."""
+    """The effects one pytest run records for test_app.py, with the recorder injected as pentimenti does. `notes` takes the
+    other files it leaves, by suffix, and what the scenario says of itself."""
     (tmp_path / "app.py").write_text(code)
     (tmp_path / "test_app.py").write_text("import app\ndef test_go():\n    app.go()\n")
     out = tmp_path / "out"
@@ -37,6 +38,9 @@ def record(tmp_path, code, notes=None):
                    check=True, capture_output=True)
     if notes is not None:
         notes.update({f.suffix: f.read_text() for f in out.iterdir() if f.suffix != ".jsonl"})
+        for f in out.glob("*.jsonl"):
+            for line in open(f):
+                notes.update(json.loads(line))
     return [e for f in out.glob("*.jsonl") for line in open(f) for e in json.loads(line)["effects"]]
 
 
@@ -247,3 +251,93 @@ def test_rows_from_a_generator_are_still_written(tmp_path, driver):
         effects = record(tmp_path / name, MANY[driver].replace("ROWS", rows).replace("URL", repr(PG and pg_url())))
         got.append([e[2]["params"] for e in effects if e[0] == "sql" and e[2]["text"].startswith("insert")])
     assert got[0] == got[1] and len(got[0]) == 1 and got[0][0][:2] == ["250 rows", "0" if "0" in got[0][0] else 0], [g[:1] for g in got]
+
+
+# ------------------------------------------------------------ MySQL and MariaDB
+# PENTIMENTI_TEST_MYSQL is the URL of a user that may use the database it names, such as mysql://u:p@127.0.0.1/test
+MYSQL = os.environ.get("PENTIMENTI_TEST_MYSQL", "")
+needs_mysql = pytest.mark.skipif(not MYSQL, reason="PENTIMENTI_TEST_MYSQL is not set")
+MY_SYNC = """
+def go():
+    c = CONNECT
+    cur = c.cursor()
+    cur.execute("create temporary table t (x int)")
+    cur.execute("insert into t values (%s)", (1,)); c.commit()
+    cur.execute("insert into t values (%s)", (2,)); c.rollback()
+    cur.execute("insert into t values (%s)", (3,))
+    cur.executemany("insert into t values (%s)", [(i,) for i in range(5)])
+    c.commit()
+    cur.execute("select count(*) from t"); assert cur.fetchall()[0][0] == 7
+    c.close()
+"""
+MY_ASYNC = """
+async def a():
+    c = await CONNECT
+    cur = await c.cursor()
+    await cur.execute("create temporary table t (x int)")
+    await cur.execute("insert into t values (%s)", (1,)); await c.commit()
+    await cur.execute("insert into t values (%s)", (2,)); await c.rollback()
+    await cur.execute("insert into t values (%s)", (3,))
+    await cur.executemany("insert into t values (%s)", [(i,) for i in range(5)])
+    await c.commit()
+    c.close()
+def go():
+    asyncio.run(a())
+"""
+
+
+def my_connect():
+    from urllib.parse import urlsplit
+    u = urlsplit(MYSQL)
+    return f"host={u.hostname!r}, port={u.port or 3306}, user={u.username!r}, password={u.password!r}, "
+
+
+@needs_mysql
+@pytest.mark.parametrize("driver", ["pymysql", "MySQLdb", "mysql.connector", "aiomysql"])
+def test_mysql_drivers_without_an_orm(tmp_path, driver):
+    """Each statement once, though the drivers' executemany calls execute, and what a rollback undoes marked."""
+    pytest.importorskip(driver)
+    db = MYSQL.rpartition("/")[2]
+    code = f"import asyncio, {driver}\n" + (MY_ASYNC if driver == "aiomysql" else MY_SYNC).replace(
+        "CONNECT", f"{driver}.connect({my_connect()}{'db' if driver == 'aiomysql' else 'database'}={db!r})")
+    got = [(e[2]["params"], bool(e[2].get("undone"))) for e in record(tmp_path, code) if e[2].get("text", "").startswith("insert")]
+    assert got == [(["1"], False), (["2"], True), (["3"], False), (["5 rows", "0", "1", "2", "3", "4"], False)]
+
+
+@needs_mysql
+@pytest.mark.parametrize("driver", ["pymysql", "mysqlconnector"])
+def test_mysql_under_an_orm_is_recorded_once(tmp_path, driver):
+    """And not what SQLAlchemy asks a new connection for itself, such as SELECT VERSION()."""
+    pytest.importorskip({"mysqlconnector": "mysql.connector"}.get(driver, driver))
+    code = (f"import sqlalchemy as sa\ndef go():\n    e = sa.create_engine({MYSQL.replace('mysql:', f'mysql+{driver}:')!r})\n"
+            "    with e.begin() as c:\n        c.exec_driver_sql('create temporary table t (x int)')\n"
+            "        c.exec_driver_sql('insert into t values (%s)', (1,))\n")
+    notes = {}
+    assert [e[2]["text"][:6] for e in record(tmp_path, code, notes) if e[0] == "sql"] == ["create", "insert"]
+    assert notes["ids_grow"]        # automatic ids do not go back with a rollback: the comparison allows for it
+
+
+# ------------------------------------------------------------ a statement given by name
+BY_NAME = {
+    "psycopg": "import psycopg\ndef go():\n    with psycopg.connect(URL) as c:\n        c.cursor().execute(query='select 1', params=())\n",
+    "psycopg2": "import psycopg2\ndef go():\n    psycopg2.connect(URL).cursor().execute(query='select 1', vars=())\n",
+    "asyncpg": "import asyncio, asyncpg\nasync def a():\n    c = await asyncpg.connect(URL)\n    assert await c.fetchval(query='select 1') == 1\n"
+               "def go():\n    asyncio.run(a())\n"}
+
+
+@needs_pg
+@pytest.mark.parametrize("driver", BY_NAME)
+def test_a_query_given_by_name_still_runs(tmp_path, driver):
+    """The probes called it `sql`, so `execute(query=...)` raised a TypeError that the app alone does not."""
+    assert [e[2]["text"] for e in record(tmp_path, BY_NAME[driver].replace("URL", repr(pg_url()))) if e[0] == "sql"] == ["select 1"]
+
+
+@needs_pg
+@pytest.mark.parametrize("cursor", ["DictCursor", "RealDictCursor", "NamedTupleCursor"])
+def test_psycopg2_cursors_of_another_class(tmp_path, cursor):
+    code = (f"import psycopg2\nfrom psycopg2.extras import {cursor}, execute_values\ndef go():\n    c = psycopg2.connect({pg_url()!r})\n"
+            f"    cur = c.cursor(cursor_factory={cursor})\n    cur.execute('create temp table t (x int)')\n"
+            "    cur.execute('insert into t values (%s)', (1,))\n    execute_values(cur, 'insert into t values %s', [(2,), (3,)])\n"
+            "    cur.execute('select x from t order by x')\n    assert [r[0] if not isinstance(r, dict) else r['x'] for r in cur] == [1, 2, 3]\n")
+    got = [e[2]["text"] for e in record(tmp_path, code) if e[0] == "sql"]
+    assert got == ["create temp table t (x int)", "insert into t values (%s)", "insert into t values (2),(3)", "select x from t order by x"]

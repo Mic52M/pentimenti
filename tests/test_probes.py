@@ -42,6 +42,8 @@ CASES = {
                        "V", "one", "two", "connect 127.0.0.1: sent"),
     'typer': ("import typer\nfrom typer.testing import CliRunner\napp = typer.Typer()\n@app.command()\ndef bill(n: int):\n    typer.echo(f'charged {n} V')\ndef go():\n    CliRunner().invoke(app, ['7'])",
         'V', 'euro', 'dollars', 'bill *: output'),
+    'typer_by_name': ("import typer\nfrom typer.testing import CliRunner\napp = typer.Typer()\n@app.command()\ndef bill(n: int):\n    typer.echo(f'charged {n} V')\ndef go():\n    CliRunner().invoke(app=app, args=['7'])",
+        'V', 'euro', 'dollars', 'bill *: output'),
     'click': ("import click\nfrom click.testing import CliRunner\n@click.command()\n@click.argument('n')\ndef bill(n):\n    click.echo(f'charged {n} V')\ndef go():\n    CliRunner().invoke(bill, ['7'])",
         'V', 'euro', 'dollars', 'bill *: output'),
     'sqlite_script': ("import sqlite3\ndef go():\n    c = sqlite3.connect(':memory:')\n    c.executescript(\"CREATE TABLE t (a TEXT); INSERT INTO t (a) VALUES ('§; x');\")",
@@ -88,6 +90,8 @@ CASES = {
     "process": ("import subprocess, sys\ndef go():\n    subprocess.run(['echo', 'V'], capture_output=True)", "V", "one", "two", "echo: argv[]"),
     "smtplib": ("import smtplib\nfrom unittest import mock\ndef go():\n    s = smtplib.SMTP()\n    with mock.patch.object(s, 'ehlo_or_helo_if_needed'), mock.patch.object(s, 'mail', return_value=(250, b'')), mock.patch.object(s, 'rcpt', return_value=(250, b'')), mock.patch.object(s, 'data', return_value=(250, b'')):\n        s.sendmail('a@x.y', ['V@x.y'], 'hi')",
                 "V", "bob", "eve", "email to bob@x.y: to[]"),
+    "smtplib_by_name": ("import smtplib\nfrom unittest import mock\ndef go():\n    s = smtplib.SMTP()\n    with mock.patch.object(s, 'ehlo_or_helo_if_needed'), mock.patch.object(s, 'mail', return_value=(250, b'')), mock.patch.object(s, 'rcpt', return_value=(250, b'')), mock.patch.object(s, 'data', return_value=(250, b'')):\n        s.sendmail(from_addr='a@x.y', to_addrs=['V@x.y'], msg='hi')",
+                "V", "bob", "eve", "email to bob@x.y: to[]"),
     "mock_keyword": ("from unittest import mock\ndef go():\n    send = mock.Mock(name='send')\n    send('http://x', headers={'X-Foo': V}, kind=1, args=2)",
                      "V", "'a\\nb'", "'a b'", "send: headers"),
     "mock_patched": ("import time\nfrom unittest import mock\ndef go():\n    with mock.patch('time.sleep', mock.Mock()):\n        time.sleep(V)",
@@ -117,7 +121,7 @@ CASES = {
     "flask_server_error": ("from flask import Flask\napp = Flask(__name__)\napp.testing = True\n@app.get('/x')\ndef x():\n    assert V\n    return {}\ndef go():\n    try:\n        app.test_client().get('/x')\n    except AssertionError:\n        pass",
                            "V", "False", "True", "GET /x: status"),
 }
-NEEDS = {"typer": "typer", "click": "click", "redis": "fakeredis", "redis_pipeline": "fakeredis", "redis_async": "fakeredis", "celery": "celery", "celery_countdown": "celery", "botocore": "botocore", "urllib3": "urllib3",
+NEEDS = {"typer": "typer", "typer_by_name": "typer", "click": "click", "redis": "fakeredis", "redis_pipeline": "fakeredis", "redis_async": "fakeredis", "celery": "celery", "celery_countdown": "celery", "botocore": "botocore", "urllib3": "urllib3",
          "flask_session": "itsdangerous", "binary_response": "flask", "response_header": "flask", "django_session": "django", "starlette_session": "itsdangerous", "aiohttp": "aiohttp", "pycurl": "pycurl", "pycurl_header": "pycurl", "django_server_error": "django", "fastapi_server_error": "fastapi", "flask_server_error": "flask", "fastapi_websocket": "fastapi", "fastapi_websocket_refused": "fastapi", "django_cookie": "django", "fastapi_cookie": "fastapi", "fastapi_header": "fastapi", "flask_redirect": "flask", "requests": "requests", "httpx": "httpx", "httpx_async": "httpx", "flask": "flask", "fastapi": "fastapi"}
 
 
@@ -160,6 +164,7 @@ def test_an_attempt_that_does_nothing_is_not_an_effect(tmp_path, monkeypatch):
     import os
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src", "pentimenti", "_inject"))
+    monkeypatch.setenv("PENTIMENTI_OUT", str(tmp_path))
     import pentimenti_recorder as rec
     got = []
     monkeypatch.setattr(rec, "emit", lambda kind, ident, **f: got.append(ident.split(" ")[0]) or {})

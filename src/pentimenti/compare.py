@@ -44,12 +44,16 @@ class Edit:
                     values_differ_between_scenarios=self.varies)
 
 
+_OBJECT = re.compile(r"(?<= object \()\d+(?=\))")      # `Flip object (95)`, as Django writes a row with no text of its own
+
+
 class Edits:
     """Changes grouped across scenarios. A group's before and after hold for every scenario in it."""
 
     def __init__(self):
         self.by_key = {}
         self.ids_move = True    # some scenario inserts more or fewer rows, so automatic keys are not the same
+        self.shift = (0, 0)     # how far back and forward an automatic id may have moved in this scenario, on MySQL
         self.outside = {}       # host -> what it answered on base and on head, to the same request
         self.opened = {}        # route -> (status on base, on head): refused before, answered now, with no credentials
 
@@ -59,6 +63,17 @@ class Edits:
             e.varies = True
         e.scenarios.add(scenario)
         e.count += 1
+
+    def moved_id(self, name, p, q):
+        """An automatic id, or the text of an object with its id, moved by no more than the rows inserted before."""
+        back, on = self.shift
+        near = lambda i, j: i == j or -back <= int(j) - int(i) <= on
+        p, q = str(p), str(q)
+        if not (back or on) or p == q:
+            return False
+        if re.fullmatch(r"\d+ \d+", f"{p} {q}"):
+            return re.search(r"(^|[_.])(id|pk)$", name) is not None and near(p, q)
+        return _OBJECT.sub("#", p) == _OBJECT.sub("#", q) and all(map(near, _OBJECT.findall(p), _OBJECT.findall(q)))
 
     def merge_undone(self, other):
         """Differences between writes that were rolled back: said apart, and not counted as an effect."""
@@ -246,8 +261,18 @@ def param_names(text, n):
     return [f"parameter {i + 1}" for i in range(n)]
 
 
+def _asked(text, i, names):
+    """The name of a parameter, also in a SELECT, where the report does not give one."""
+    if not names[i].startswith("parameter "):
+        return names[i]
+    holes = [m.start() for m in re.finditer(r"\?|%s", text)]
+    column = re.search(r"([\w.\"`]+) ?= ?$", text[:holes[i]]) if len(holes) == len(names) else None
+    return _clean(column[1]).split(".")[-1] if column else names[i]
+
+
 ELAPSED = re.compile(r"duration|elapsed|latency|took|_ms$|millis|time", re.I)
 MEASURED = re.compile(r"duration|elapsed|latency|took|_ms$|millis", re.I)
+TIMER = re.compile(r"(^|[._])(timer|timing|observe)$")         # what a client of StatsD or Prometheus is told
 SETTING = re.compile(r"(^|_)(timeout|max|min|limit|ttl|interval|delay|threshold|expir\w*|retry|budget)(_|$)", re.I)
 
 
@@ -390,15 +415,18 @@ def learn_volatile(base, again, head):
 _HERE = re.compile(r"\S+ (?:127\.0\.0\.1|localhost|::1|\[::1\])(?:[:/]|$)")
 
 
+_LOST = re.compile(r"^raised (ConnectionReset|ConnectionAborted|BrokenPipe)Error$")
+
+
 def _waits(effects):
     """Calls to a server on this machine made again because it was not ready: how many it takes is a matter of time.
     Those that got no connection, when the same is made later, and those to read that are the same as the next, answer
     included. The last one stays, whatever it got."""
     out, again, later, after = set(), set(), set(), None
     for n in range(len(effects) - 1, -1, -1):
-        kind, name, f = effects[n]
+        kind, name, f = effects[n][:3]
         if kind == "http" and _HERE.match(name):
-            if name in later and str(f.get("status")).startswith("raised ") and "Connect" in str(f["status"]):
+            if name in later and str(f.get("status")).startswith("raised ") and "Connect" in str(f["status"]) and not _LOST.search(f["status"]):
                 out.add(n)
             elif name.startswith(("GET ", "HEAD ")) and (name, f) == after:
                 again.add(n)
@@ -423,17 +451,18 @@ class Scenario:
     def __init__(self, raw, polled=()):
         self.ok, self.error = raw["ok"], raw.get("error", "")
         # ";" alone is how a driver asks whether the connection is alive
-        self.sql = [q for k, _, f in raw["effects"] if k == "sql" and f["text"].strip(" ;\r\n\t") for q in _each_row(Sql(f))]
+        self.sql = [q for k, _, f, *_t in raw["effects"] if k == "sql" and f["text"].strip(" ;\r\n\t") for q in _each_row(Sql(f))]
         # A file event says only that a file was written or removed: how many times is not behaviour
         # (a log opened to create it, then by its handler, depends on which parallel worker came first).
         files = set()
         waits, more = _waits(raw["effects"])
         waits |= {n for n in more if polled and norm(raw["effects"][n][1]) in polled}
-        self.other = [Other(k, i, f) for n, (k, i, f) in enumerate(raw["effects"]) if k != "sql" and n not in waits
+        self.other = [Other(k, i, f, *thread) for n, (k, i, f, *thread) in enumerate(raw["effects"]) if k != "sql" and n not in waits
                       and not (k == "file" and (i in files or files.add(i)))]
         self.size = len(raw["effects"])
         self.expect = raw.get("expect")
-        self.at, self.took = raw.get("at", 0), raw.get("took", 0)
+        self.ids_grow = raw.get("ids_grow", False)
+        self.at, self.took, self.real = raw.get("at", 0), raw.get("took", 0), raw.get("real", 0)
 
     def masked(self):
         """Two maps from (kind, what, field): to the times written there, and to the values that look random."""
@@ -520,11 +549,15 @@ def compare_times(name, a, b, n, ta, tb, tn, edits):
         kind, what, field = key
         title = _title(*key)
         old, again, new = sorted(old), sorted(again), sorted(new)
-        apart = lambda x, y, sx, sy: min(abs(x[0] - y[0]), abs((x[0] - sx) - (y[0] - sy)))    # or a scenario started elsewhere
-        if any(apart(x, y, a.at, b.at) > slack for x, y in zip(old, again)):
+        # Told from the same instant, from the start of the scenario, or from its start by the machine's own time, which
+        # is what the date of a file and time.asctime() go by. The last one only if it explains the two base runs.
+        clocks = [lambda r: 0, lambda r: r.at]
+        if all(abs((x[0] - a.real) - (y[0] - b.real)) <= slack for x, y in zip(old, again)):
+            clocks.append(lambda r: r.real)
+        if any(min(abs((x[0] - k(a)) - (y[0] - k(b))) for k in clocks) > slack for x, y in zip(old, again)):
             continue        # varies by itself
         for x, y in zip(old, new):
-            if apart(x, y, a.at, n.at) > slack:
+            if min(abs((x[0] - k(a)) - (y[0] - k(n))) for k in clocks) > slack:
                 by = _shift(y[0] - x[0])
                 edits.add(name, ("time", what, field, by), kind, title, x[2], f"{y[2]} ({by})")
                 break
@@ -563,7 +596,7 @@ def compare_writes(name, a, b, n, volatile, edits):
     compare_sql(name, *kept, volatile, edits)
     if any(undone):
         inner = Edits()
-        inner.ids_move, inner.by_chance = edits.ids_move, edits.by_chance
+        inner.ids_move, inner.by_chance, inner.shift = edits.ids_move, edits.by_chance, edits.shift
         compare_sql(name, *undone, volatile, inner)
         edits.merge_undone(inner)
 
@@ -629,7 +662,7 @@ def compare_sql(name, a, b, n, volatile, edits):
                 continue                    # automatic keys shift when an earlier row is added or removed; an INSERT given one chose it
             if p != q and i in x.wild:
                 p, q = x.beyond(i, q) or (p, p)
-            if p != q and not _jitter(names[i], p, q):
+            if p != q and not _jitter(names[i], p, q) and not edits.moved_id(_asked(x.text, i, names), p, q):
                 # a named column with the same values is one change whatever the statement's shape
                 where = x.text if names[i].startswith("parameter ") else sql_label(x.text)
                 edits.add(name, ("value", where, names[i], p, q), "sql", f"{sql_label(x.text)}: {names[i]} has a new value", p, q)
@@ -803,7 +836,7 @@ def _edit_values(name, x, y, edits):
     for one, two in zip(rx, ry):
         for col, (p, wild) in one.items():
             q = two.get(col, (p,))[0]
-            if p != q and not wild and not _jitter(col, p, q) and not (
+            if p != q and not wild and not _jitter(col, p, q) and not edits.moved_id(col, p, q) and not (
                     edits.ids_move and col == "id" and re.fullmatch(r"\d+ \d+", f"{p} {q}")):
                 edits.add(name, ("value", label, col, p, q), "sql", f"{label}: {col} has a new value", p, q)
 
@@ -941,8 +974,8 @@ _SEG = re.compile(r"^(\d+|<[\w]+>)$")
 
 
 class Other:
-    def __init__(self, kind, ident, f):
-        self.kind, self.name = kind, norm(ident)
+    def __init__(self, kind, ident, f, thread=0):
+        self.kind, self.name, self.thread = kind, norm(ident), thread
         verb, _, path = self.name.partition(" ")
         path = path.split("?")[0]
         self.loose = verb + " " + "/".join("*" if _SEG.match(s) else s for s in path.split("/")) if path else verb
@@ -954,12 +987,62 @@ class Other:
             except ValueError:
                 pass
         self.tree = _clean_tree(f)
+        if kind == "http" and _LOST.match(str(f.get("status"))) and _HERE.match(self.name):
+            self.tree["status"] = "raised ConnectionResetError"     # the other side hung up: by which name one learns it is a matter of time
+
+
+def _same(e):
+    return e.kind, e.name, json.dumps(e.tree, sort_keys=True, default=str)
+
+
+def _from_threads(effects):
+    """The kinds of effect that several threads had, so that their order is a matter of chance."""
+    threads = defaultdict(set)
+    for e in effects:
+        threads[e.kind, e.loose].add(e.thread)
+    return {k for k, t in threads.items() if len(t) > 1}
 
 
 def pair_others(a, b):
+    p0, mixed = [], _from_threads(a) | _from_threads(b)
+    if mixed:       # equal ones first, whatever their place
+        p0, ra, rb = align([e for e in a if (e.kind, e.loose) in mixed], [e for e in b if (e.kind, e.loose) in mixed], _same)
+        paired = {id(e) for p in p0 for e in p}
+        a, b = ([e for e in x if id(e) not in paired] for x in (a, b))
     p1, ra, rb = align(a, b, lambda e: (e.kind, e.name))
     p2, ra, rb = align(ra, rb, lambda e: (e.kind, e.loose))
-    return p1 + p2, ra, rb
+    return p0 + _reordered(p1) + p2, ra, rb
+
+
+def _reordered(pairs):
+    """The same lines of a log in another order are the same: what goes through a set of classes finds them by their address
+    in memory. Only when all the lines that differ are there on the other side."""
+    apart = defaultdict(list)
+    for i, (x, y) in enumerate(pairs):
+        if x.kind == "log" and _same(x) != _same(y):
+            apart[x.name].append(i)
+    for places in apart.values():
+        old, new = [pairs[i][0] for i in places], [pairs[i][1] for i in places]
+        if Counter(map(_same, old)) == Counter(map(_same, new)):
+            for i, pair in zip(places, align(old, new, _same)[0]):
+                pairs[i] = pair
+    return pairs
+
+
+def _repeated(effects):
+    """By title, what is repeated most and how many times."""
+    seen = defaultdict(Counter)
+    for e in effects:
+        seen[_where(e)][_same(e)] += 1
+    return {k: c.most_common(1)[0] for k, c in seen.items()}
+
+
+def _against_the_clock(a, b, n):
+    """What a loop repeats until a time is over, with a wait that the test replaced: identical effects, ten or more in each
+    base run and not as many in both, and some on head. How many there are says how fast the machine was."""
+    x, y, z = map(_repeated, (a, b, n))
+    return {same for k in x.keys() & y.keys() & z.keys() if min(x[k][1], y[k][1]) >= 10 and x[k][1] != y[k][1]
+            for same in (x[k][0], z[k][0])}
 
 
 def compare_others(name, a, b, n, edits):
@@ -990,6 +1073,9 @@ def compare_others(name, a, b, n, edits):
             o = edits.outside.setdefault(h, {"before": old, "after": new, "scenarios": 0, "effects": 0})
             o["scenarios"] += 1
             o["effects"] += dropped
+    loops = _against_the_clock(a, b, n)
+    if loops:
+        gone, came = ([e for e in l if _same(e) not in loops or not edits.by_chance(_where(e))] for l in (gone, came))
     p, gone, came = align(gone, came, lambda e: e.shape)
     for x, y in p:
         if id(x) in mask and mask[id(x)].name != x.name:
@@ -1046,6 +1132,14 @@ def _where(x):
     return x.loose
 
 
+def _is_close(old, new):
+    """Two measures in seconds within 10 ms, as for a `timedelta`."""
+    try:
+        return abs(float(old) - float(new)) <= .01
+    except (TypeError, ValueError):
+        return False
+
+
 def _edit_tree(name, x, m, y, edits):
     where = _where(x)
     found = list(diff_tree(x.tree, m.tree, y.tree))
@@ -1060,6 +1154,10 @@ def _edit_tree(name, x, m, y, edits):
         if what in ("gone", "came"):
             fields[what].append((p, old if what == "gone" else new))
         elif what == "value" and _jitter(p.split(".")[-1].rstrip("[]"), str(old), str(new)):
+            continue
+        elif what == "value" and edits.moved_id(p.rstrip("[]"), old, new):
+            continue
+        elif what == "value" and TIMER.search(x.name) and "." in str(old) + str(new) and _is_close(old, new):
             continue
         elif what == "value":
             page = "html" in str(x.tree.get("type")) or _is_html(old) and _is_html(new)
@@ -1438,6 +1536,25 @@ def _keep_repeated(edits, other):
     return dict(once)
 
 
+def _id_shifts(A, N):
+    """For each scenario, by how much an automatic id may have moved back and forward: the rows that head inserted in one
+    table less and more than base, up to there. Only on MySQL and MariaDB: PostgreSQL's sequences are pinned, SQLite's ids
+    go back with the rollback."""
+    if not any(s.ids_grow for s in N.values()):
+        return {}
+    rows = lambda s: Counter(sql_label(q.text) for q in s.sql if q.text[:6].upper() == "INSERT")
+    less, more, out = Counter(), Counter(), {}
+    for k, a in A.items():
+        if k not in N:
+            less += rows(a)
+    for k, n in N.items():
+        old, new = rows(A[k]) if k in A else Counter(), rows(n)
+        less += old - new
+        more += new - old
+        out[k] = (max(less.values(), default=0), max(more.values(), default=0))
+    return out
+
+
 def compare(base, again, head, repeat=None):
     """Each argument maps scenario name to its raw record. Returns the report data. `repeat` is a second run of head:
     a change that it does not show too is set aside."""
@@ -1448,7 +1565,7 @@ def compare(base, again, head, repeat=None):
     by_chance = _by_chance(A, B, N)
     moved = _settle(A, N, {l for l in _settle(A, B) if by_chance(l)})
     volatile, edits = learn_volatile(A, B, N), Edits()
-    edits.by_chance = by_chance
+    edits.by_chance, shifts = by_chance, _id_shifts(A, N)
     broken, fixed, missing, fixed_why, mock_gone = [], [], [], {}, {}
     inserts = lambda s: Counter(sql_label(q.text) for q in s.sql if q.text[:6].upper() == "INSERT")
     edits.ids_move = set(A) != set(N) or any(a.ok != N[k].ok or inserts(a) != inserts(N[k]) for k, a in A.items())
@@ -1472,6 +1589,7 @@ def compare(base, again, head, repeat=None):
         b = B.get(name)
         if b is None:
             continue
+        edits.shift = shifts.get(name, (0, 0))
         compare_writes(name, a.sql, b.sql, n.sql, volatile, edits)
         compare_others(name, a.other, b.other, n.other, edits)
         compare_masked(name, a, b, n, edits)

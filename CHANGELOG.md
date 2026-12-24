@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.1 (December 24, 2026)
+
+**Upgrade if your code gives the query by name: with 0.2.0 `execute(query=...)` failed under pentimenti.**
+
+### Fixed
+
+- `execute(query=...)` with psycopg and psycopg2, and `fetch(query=...)` with asyncpg, raised a `TypeError` that the app alone does not. Every function pentimenti stands in for now takes its arguments by the original's names, and a test checks them all.
+- Emails sent with `sendmail(from_addr=..., to_addrs=...)` and commands run with Typer's `invoke(app=...)` were not recorded.
+- psycopg2's `DictCursor`, `RealDictCursor` and `NamedTupleCursor` were not recorded.
+- Under pytest-xdist, `--dist=loadgroup` was ignored: tests of one group ran in several workers at once.
+- What one run left in the temporary folder was there for the next. Each run has its own.
+- False changes: the order of calls made by several threads and of the same lines of a log, loops against the clock, dates of files, measures told to StatsD, a local server that hangs up under one error or another.
+
+### Added
+
+- PyMySQL, mysqlclient, MySQL Connector/Python and aiomysql without an ORM. MariaDB and MySQL are tested, and automatic ids that shift there, where a rollback does not take them back, are told from a change.
+
 ## 0.2.0 (December 24, 2026)
 
 **Upgrade if you use 0.1.0: it could change what your tests do.**

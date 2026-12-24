@@ -24,8 +24,17 @@ jobs:
           POSTGRES_USER: pentimenti
           POSTGRES_PASSWORD: pentimenti
         ports: ["5432:5432"]
+      mysql:
+        image: mysql:8.4
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ppentimenti" --health-interval 2s --health-timeout 5s --health-retries 40
+        env:
+          MYSQL_ROOT_PASSWORD: pentimenti
+          MYSQL_DATABASE: pentimenti
+        ports: ["3306:3306"]
     env:
       PENTIMENTI_TEST_PG: postgresql://pentimenti:pentimenti@localhost:5432
+      PENTIMENTI_TEST_MYSQL: mysql://root:pentimenti@127.0.0.1/pentimenti
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
