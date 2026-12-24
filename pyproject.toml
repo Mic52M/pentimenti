@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pentimenti"
-version = "0.1.0"
+version = "0.2.0"
 description = "Check what a code change really does: run the old and the new version and compare responses, database writes, emails, outgoing HTTP and files."
 readme = "README.md"
 license = "Apache-2.0"

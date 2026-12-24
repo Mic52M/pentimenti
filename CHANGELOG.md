@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (December 24, 2026)
 
 **Upgrade if you use 0.1.0: it could change what your tests do.**
 

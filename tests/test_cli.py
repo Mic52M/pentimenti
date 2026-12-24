@@ -543,7 +543,8 @@ def test_a_condition_split_over_lines_is_watched_where_its_code_is():
                 ):
                     data[name] = 1
         """)
-    assert watched_statements(src, ast.parse(src), set(range(1, 8))) == {2, 4, 7}
+    first = 4 if sys.version_info >= (3, 12) else 3        # older Pythons do give code to the `if (` line
+    assert watched_statements(src, ast.parse(src), set(range(1, 8))) == {2, first, 7}
 
 
 def test_a_value_signed_with_the_time_is_not_taken_for_a_fixed_one(tmp_path):
