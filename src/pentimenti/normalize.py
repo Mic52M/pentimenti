@@ -15,6 +15,8 @@ _PROTOCOL = (rf"\b{_D}[a-z]*, \d\d?[ -]{_M}[ -](?:\d{{4}}|\d\d) \d\d:\d\d:\d\d (
              rf"\b\d\d/{_M}/\d{{4}}:\d\d:\d\d:\d\d [+-]\d{{4}}",
              r"\b20\d{6}T\d{6}Z\b")
 _DT_TIME = r"\b\d\d:\d\d:\d\d\.\d{3,9}\b"
+_SPLIT_TIME = r"\b\d\d?:\d\d:\d\d\.<[^<>]{1,200}>\d{3,6}(?!\d)"     # 10:36:35.<small>009</small>
+_HOUR = r"\b20\d\d-[01]\d-[0-3]\dT[0-2]\d\b(?!:?\d)"         # 2026-12-29T10, a key to count by the hour
 _PEM = r"(-----BEGIN [A-Z0-9 ]+-----)[\s\S]*?(-----END )"
 _FOLDER = r"((?:/private)?/var/folders/)[^/\s'\",)]+/[^/\s'\",)]+/[A-Z]/[^/\s'\",)]+"       # macOS
 # In names of files and addresses: 20261222115204, 20261222_115204, 20261222-115204
@@ -45,6 +47,8 @@ _RULES = [(re.compile(p), s) for p, s in [
     (r"datetime\.(?:datetime|time)\([^()]*(?:\([^()]*\)[^()]*)*\)", "<time>"),
     *((p, "<time>") for p in _PROTOCOL + (_JOINED,) + _WRITTEN),
     (_DT, "<time>"),
+    (_SPLIT_TIME, "<time>"),
+    (_HOUR, "<time>"),
     (_DT_TIME, "<time>"),     # a time of day to the microsecond comes from a clock
     # Epoch seconds or milliseconds; not the decimals of a number, such as 4.1734567890
     (r"(?<!\d\.)\b1[6-9]\d{8}(?:\d{3})?(?:\.\d+)?\b", "<timestamp>"),

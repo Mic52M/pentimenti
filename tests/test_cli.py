@@ -708,3 +708,40 @@ def test_each_run_has_a_temporary_folder_of_its_own(tmp_path):
     base = os.path.realpath(tempfile.gettempdir())
     assert f"{base}/pentimenti-test-shared" in kept             # in the recording it is the folder it stands in for
     assert not os.path.exists(f"{base}/pentimenti-test-shared")
+
+
+def test_a_scenario_can_import_pentimenti_from_outside_the_environment(tmp_path):
+    """The command may live elsewhere (uvx): -S leaves this environment's packages out."""
+    from pathlib import Path
+
+    import pentimenti as package
+
+    code = "import sitecustomize, pentimenti; print(pentimenti.__file__)"
+    inject = Path(package.__file__).parent / "_inject"
+    r = subprocess.run([sys.executable, "-S", "-c", code], capture_output=True, text=True, cwd=tmp_path,
+                       env={"PYTHONPATH": str(inject), "PENTIMENTI_OUT": str(tmp_path), "PATH": "/usr/bin:/bin"})
+    assert Path(r.stdout.strip()) == Path(package.__file__), r.stderr
+
+
+def test_when_nothing_works_on_base_the_reason_is_told(repo):
+    (repo / "scenarios.py").write_text("import not_there\ndef test_it():\n    pass\n")
+    code, out, err = pentimenti("-s", "scenarios.py")
+    assert "every scenario fails on base" in out
+    assert "The first one: ModuleNotFoundError: No module named 'not_there'" in out
+
+
+@pytest.mark.parametrize("choose", [True, False])
+def test_a_base_where_everything_failed_is_not_kept(repo, tmp_path_factory, choose):
+    """The database was down: once it is up again, the next run must not compare with what failed."""
+    up = tmp_path_factory.mktemp("service") / "up"
+    (repo / "test_app.py").write_text(f"import app, os\ndef test_order():\n    assert os.path.exists({str(up)!r}), 'down'\n    app.order(1)\n")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "needs a service"], check=True)
+    (repo / "app.py").write_text((repo / "app.py").read_text().replace("total = price", "total = price * 2"))
+    args = [] if choose else ["--all-tests"]
+    code, out, err = pentimenti(*args)
+    assert "Nothing was compared" in out and "The first one: AssertionError: down" in out, out
+    up.write_text("")
+    code, out, err = pentimenti(*args)
+    assert "reusing" not in err and "now pass" not in out and "1 change in behaviour" in out, out
+    code, out, err = pentimenti(*args)
+    assert "reusing" in err and "1 change in behaviour" in out, out

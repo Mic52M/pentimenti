@@ -22,6 +22,7 @@ A naive comparison is useless: on Healthchecks, 95% of tests "differ" between tw
 | cookiecutter (command line) | 383 | 4,323 | 0 |
 | beets (command line, tests in random order) | 3,069 | 121,969 | 0, and 2 reads by a thread |
 | Kinto (Pyramid, on PostgreSQL, Redis and memcached) | 2,486 | 22,624 | 1, a time in milliseconds |
+| Bugsink (Django), with 0.3.1 | 947 | 28,590 | 0 |
 | datasette (ASGI), with `--confirm` | 5,576 | 791,781 | 0 (see [limits](LIMITS.md)) |
 
 **Missed changes.** Two measures. In the first, a script alters one effect at a time in what those test suites recorded (a write that is gone, another value, a field missing from a response), and the comparison must say so:

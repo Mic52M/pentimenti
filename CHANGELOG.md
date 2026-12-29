@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1 (December 29, 2026)
+
+### Fixed
+
+- A base run in which every test failed, because the database was down or a setting was wrong, was kept and compared with head on the next run. It is no longer kept, and no longer used to choose which tests to run.
+- On SQLite, Django's `TransactionTestCase` leaves the counters of automatic ids where they are, so a test that ran on one version only moved the ids of every later test, and each was reported. An id that moved by no more than the rows inserted before it is not a change, as on MySQL.
+- Reported as changes though nothing had changed: a time padded to a width in a log (`{ms:6.2f}ms`), a time that stops at the hour (`2026-12-29T10`) or has its milliseconds in a tag of their own, a tiny measure (`9.1e-06`), a measured duration in JSON kept as text, up to 10 ms, and, in JSON, a name that is the digest of something that varies.
+- The columns of `INSERT OR IGNORE`, `INSERT IGNORE` and `REPLACE` had no names in the report.
+- A scenario with `import pentimenti` did not load when pentimenti was installed outside the project's environment.
+
+### Changed
+
+- When every scenario fails on base, the report gives the reason of the first one.
+- New example, `examples/regressions`: four commits of open source projects that caused a problem.
+
 ## 0.3.0 (December 29, 2026)
 
 ### Added

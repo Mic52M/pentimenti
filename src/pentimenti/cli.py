@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from . import __version__, cache, config, demo, freshdb
-from .compare import compare
+from .compare import _reason, compare
 from .select import changed_functions, hunks, pick
 from .report import render
 
@@ -510,6 +510,12 @@ def _unwatched(asked, base, head):
     return out
 
 
+def _works(run):
+    """False when every test fails: a service that is down, a wrong setting. Such a run is not kept, so the next one,
+    with that put right, starts afresh."""
+    return any(d["ok"] for d in run[0].values())
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd = []
@@ -647,6 +653,8 @@ def main(argv=None):
             test_map = first[3]["map"]
             if test_map is None:
                 why = first[3]["nomap"] or "the run saved no map of which tests reach which functions"
+            elif not _works(first):
+                why = "every test fails on base, so which functions they reach is not known"
             elif use_cache:
                 cache.save(kmap, test_map)
         skip, selection = None, None
@@ -677,9 +685,9 @@ def main(argv=None):
                 learn = use_cache and choose and kept_map is None and first is None and skip is None
                 two = go("[2/3] running base again, to learn what varies by itself", base, "2", None,
                          {**extra, **({"PENTIMENTI_MAP": "1"} if learn else {})}, n=1)
-                if learn and two[3]["map"] is not None:
+                if learn and two[3]["map"] is not None and _works(two):
                     cache.save(kmap, two[3]["map"])
-            if use_cache:
+            if use_cache and _works(one) and _works(two):
                 cache.save(kbase, {"runs": [one[0], two[0]], "env": one[3]["env"], "calls": one[3]["calls"], "at": cache.now()})
             return [one, two]
 
@@ -745,6 +753,7 @@ def main(argv=None):
         head_runs = got[-1][0]
         both = r["failing_both"] = [k for k, d in got[0][0].items() if not d["ok"] and not head_runs.get(k, {}).get("ok", True)]
         if both:
+            r["failing_why"] = _reason(got[0][0][both[0]].get("error") or "")
             r["warnings"].append(f"{len(both)} scenario(s) fail on both versions: they are compared only up to where they fail. "
                                  f"{', '.join(both[:3])}{f' and {len(both) - 3} more (--json names them all)' if len(both) > 3 else ''}. "
                                  "If they pass without pentimenti, it is pentimenti that breaks them: please report it.")

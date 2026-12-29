@@ -210,7 +210,7 @@ For the Claude directory the repository holds [`plugin-skill/`](https://github.c
 
 Other agents can follow the same steps: they are plain text in [`plugin/skills/pentimenti/SKILL.md`](https://github.com/Mic52M/pentimenti/blob/main/plugin/skills/pentimenti/SKILL.md). For Claude Code without the plugin, copy that folder to `.claude/skills/` in your project.
 
-The same method, tried on five commits of a real project, is in [`examples/mealie`](https://github.com/Mic52M/pentimenti/blob/main/examples/mealie/README.md); [`examples/healthchecks`](https://github.com/Mic52M/pentimenti/blob/main/examples/healthchecks/README.md) checks a security fix whose own tests mock the part that changed.
+The same method, tried on five commits of a real project, is in [`examples/mealie`](https://github.com/Mic52M/pentimenti/blob/main/examples/mealie/README.md); [`examples/healthchecks`](https://github.com/Mic52M/pentimenti/blob/main/examples/healthchecks/README.md) checks a security fix whose own tests mock the part that changed. [`examples/regressions`](https://github.com/Mic52M/pentimenti/blob/main/examples/regressions/README.md) runs it on four commits of RomM, Datasette and beets that caused a problem.
 
 ## What it records
 

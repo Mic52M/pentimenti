@@ -1449,3 +1449,69 @@ def test_an_ignored_change_and_the_expectations():
         a["t"]["expect"] = n["t"]["expect"] = {"what": what, "where": where}
         return compare(a, a, n, ignore=IGNORE)["expectations"][0]["ok"]
     assert run("same", None) and run("change", "GET /x")
+
+
+def test_only_rows_that_stay_move_the_ids_of_later_scenarios():
+    """On SQLite a TransactionTestCase leaves the counters where they are, while a TestCase takes them back: its rows do
+    not count, or a wrong id would pass for one that moved."""
+    ins = lambda t, *v: ("sql", "INSERT", {"text": f"INSERT INTO `{t}` (`project_id`) VALUES (%s)", "params": [str(x) for x in v], "many": False})
+    def run(rows, id, stay=True, gone=False):
+        out = {k: dict(_mixed(*e)["t"], scenario=k, ids_grow=stay) for k, e in
+               (("first", [ins("project", 0)] * rows), ("then", [ins("event", id)]))}
+        if gone:
+            del out["first"]
+        return out
+    changed = lambda a, n: {s for e in compare(a, a, n)["edits"] for s in e.scenarios}
+    assert changed(run(6, 22), run(0, 16, gone=True)) == set()          # its file does not import on head
+    assert changed(run(6, 22), run(0, 15, gone=True)) == {"then"}
+    assert changed(run(6, 22, stay=False), run(0, 16, stay=False, gone=True)) == {"then"}
+
+
+@pytest.mark.parametrize("verb", ["INSERT OR IGNORE", "INSERT IGNORE", "INSERT OR REPLACE", "REPLACE"])
+def test_the_columns_of_other_inserts_have_names(verb):
+    text = f"{verb} INTO tag (event, name) VALUES (?, ?), (?, ?)"
+    a, n = rec(sql(text, 1, "a", 1, "b")), rec(sql(text, 1, "a", 1, "c"))
+    assert titles(a, a, n) == [f"{verb.split()[0]} tag: name has a new value"]
+    plain = rec(sql(text.replace(verb, "INSERT"), 1, "a", 1, "b"))
+    assert len(titles(a, a, plain)) >= 1                # whether a conflict stops it is behaviour
+
+
+def test_a_name_that_is_the_digest_of_something_that_varies():
+    """Bugsink answers by the checksum of a zip, which holds the time it was made."""
+    from hashlib import sha1
+    answer = lambda *of: rec(resp("/x", {sha1(o.encode()).hexdigest(): {"state": "ok"} for o in of}))
+    a, b = answer("fixed", "10:36:02"), answer("fixed", "10:36:14")
+    assert titles(a, b, answer("fixed", "10:36:04")) == []
+    assert len(titles(a, b, answer("other", "10:36:04"))) == 1                      # the one that did not vary is gone
+    assert len(titles(a, a, answer("fixed", "10:36:04"))) == 2                      # both base runs agree: head differs
+    plain = lambda **k: rec(resp("/x", {sha1(k.pop("of").encode()).hexdigest(): 1, **k}))
+    assert titles(plain(of="1"), plain(of="2"), plain(of="3", note=1)) == ["GET /x: new field note"]
+
+
+def test_an_hour_to_count_by():
+    from pentimenti.normalize import norm
+    assert norm('{"2026-12-29T11": 1}') == norm('{"2026-12-29T10": 1}') == '{"<time>": 1}'
+    assert norm("2026-12-29T10:15:00") == "<time>"
+    assert norm("2026-12-29") == "2026-12-29"
+
+
+def test_a_measured_duration_in_json_kept_as_text():
+    def row(duration, ok=True, limit=1.0):
+        text = json.dumps({"attempts": [{"ok": ok, "duration": duration, "timeout": limit}]})
+        return rec(sql("UPDATE t SET diagnostics = ? WHERE id = ?", text, 1))
+    assert titles(row(0.0), row(0.0), row(0.001)) == []
+    for other in (row(0.001, ok=False), row(0.5), row(0.0, limit=1.005)):
+        assert len(titles(row(0.0), row(0.0), other)) == 1
+
+
+def test_a_time_with_its_milliseconds_in_another_tag():
+    from pentimenti.normalize import norm
+    page = '<td>29 Dec 10:36:35.<span class="text-xs">%s</span></td>'
+    assert norm(page % "009") == norm(page % "022")
+    assert "2026" in norm("<b>10:36:35.</b> 2026") and "12" in norm("9:00:00.<i>12</i>")
+
+
+def test_a_tiny_measure_with_an_exponent_is_one_number():
+    call = lambda v, name="lock": rec(("mock", "inc_stat", {"args": [f"{name}: {v}"]}))
+    assert titles(call("9.1e-06"), call("8.4e-06"), call("1.23e-05")) == []
+    assert len(titles(call("9.1e-06"), call("8.4e-06"), call("1.23e-05", "unlock"))) == 1

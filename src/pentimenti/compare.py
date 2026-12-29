@@ -11,7 +11,7 @@ from functools import lru_cache
 
 from .normalize import norm
 
-TOKEN = re.compile(r"\d+(?:\.\d+)+|\w+|\W")      # 53.2 is one number, not 53 and 2
+TOKEN = re.compile(r"\d+(?:\.\d+)?e[+-]\d\d\b|\d+(?:\.\d+)+|\w+|\W")      # 53.2 is one number, not 53 and 2, and so is 9.1e-06
 
 
 # Statements that leave nothing behind by themselves. What a rollback undoes is said of the write it undoes.
@@ -52,7 +52,7 @@ class Edits:
     def __init__(self):
         self.by_key = {}
         self.ids_move = True    # some scenario inserts more or fewer rows, so automatic keys are not the same
-        self.shift = (0, 0)     # how far back and forward an automatic id may have moved in this scenario, on MySQL
+        self.shift = (0, 0)     # how far back and forward an automatic id may have moved in this scenario
         self.outside = {}       # host -> what it answered on base and on head, to the same request
         self.opened = {}        # route -> (status on base, on head): refused before, answered now, with no credentials
 
@@ -90,6 +90,7 @@ class Edits:
 
 # ---------------------------------------------------------------------- SQL
 _IN = re.compile(r"\bIN \((?:\?|%s|:\w+)(?:, ?(?:\?|%s|:\w+))*\)")
+_INTO = r"(?:INSERT(?: OR \w+| IGNORE)?|REPLACE) INTO"         # INSERT OR IGNORE on SQLite, INSERT IGNORE on MySQL
 _VERB = re.compile(r"\s*(\w+)")
 _TABLE = re.compile(r'\b(?:FROM|INTO|UPDATE|TABLE(?: IF (?:NOT )?EXISTS)?)\s+[`"]?([\w.]+)', re.I)
 
@@ -212,7 +213,7 @@ def sql_columns(s):
     m = re.match(r"(SELECT (?:DISTINCT )?)(.*?)( FROM .*)$", s, re.I)
     if m:
         return m[1] + "..." + m[3], tuple(_clean(c) for c in _split(m[2]))
-    m = re.match(r"(INSERT INTO (\S+?) ?\()([^)]*)\) VALUES ?.*?( RETURNING .*| ON CONFLICT.*)?$", s, re.I)
+    m = re.match(r"(" + _INTO + r" (\S+?) ?\()([^)]*)\) VALUES ?.*?( RETURNING .*| ON CONFLICT.*)?$", s, re.I)
     if m:
         t = _clean(m[2])
         return m[1] + "..." + (m[4] or ""), tuple(f"{t}.{_clean(c)}" for c in _split(m[3]))
@@ -243,7 +244,7 @@ def _update_names(text):
 @lru_cache(maxsize=50_000)
 def param_names(text, n):
     """Names for the parameters of a simple INSERT or UPDATE, when they line up."""
-    m = re.match(r"INSERT INTO \S+ ?\(([^)]*)\) VALUES ?((?:\([^()]*\)(?:, ?)?)+)", text, re.I)
+    m = re.match(_INTO + r" \S+ ?\(([^)]*)\) VALUES ?((?:\([^()]*\)(?:, ?)?)+)", text, re.I)
     if m:
         cols = [_clean(c) for c in _split(m[1])]
         rows = re.findall(r"\(([^()]*)\)", m[2])
@@ -301,10 +302,34 @@ def _jitter(name, p, q):
     try:
         a, b = float(p), float(q)
     except ValueError:                          # a text with durations in it, such as a line of a log
+        if p[:2] in _JSON and q[:2] in _JSON:
+            return _json_jitter(p, q)
         a, b = _SPAN.findall(p), _SPAN.findall(q)
         return bool(a) and len(a) == len(b) and _SPAN.sub("", p) == _SPAN.sub("", q) and all(
             x == y or _jitter(name, x, y) for x, y in zip(a, b))
-    return bool(MEASURED.search(name)) and not SETTING.search(name) and abs(a - b) <= 0.01 * max(abs(a), abs(b))
+    near = max(0.01 * max(abs(a), abs(b)), 0.01 if "." in p and "." in q else 0)        # as for a timedelta
+    return bool(MEASURED.search(name)) and not SETTING.search(name) and abs(a - b) <= near
+
+
+_JSON = ("'{", "'[", '{"', "[{")
+
+
+def _json_jitter(p, q):
+    """JSON kept as text, in a column or a field, where only measured durations moved."""
+    try:
+        a, b = (json.loads(v[1:-1] if v[0] == "'" else v) for v in (p, q))
+    except ValueError:
+        return False
+
+    def same(name, x, y):
+        if type(x) is not type(y):
+            return False
+        if isinstance(x, dict):
+            return list(x) == list(y) and all(same(k, x[k], y[k]) for k in x)
+        if isinstance(x, list):
+            return len(x) == len(y) and all(same(name, i, j) for i, j in zip(x, y))
+        return x == y or isinstance(x, float) and _jitter(name, str(x), str(y))
+    return same("", a, b)
 
 
 CLOCKY = re.compile(r"^(<time>|<timestamp>|-?\d+(\.\d+)?|datetime\.timedelta\(.*\))$")
@@ -803,7 +828,7 @@ def _cells(s):
             return p
         return (_HOLES.sub(one, expr) if params else expr).strip(), wild
 
-    m = re.match(r"INSERT INTO \S+ ?\(([^)]*)\) VALUES ?(.*)$", s.text, re.I)
+    m = re.match(_INTO + r" \S+ ?\(([^)]*)\) VALUES ?(.*)$", s.text, re.I)
     if m:
         cols, rows = [_clean(c) for c in _split(m[1])], []
         for group in _split(m[2]):
@@ -871,6 +896,17 @@ def _clean_tree(v):
     return norm(v) if isinstance(v, str) else v
 
 
+_DIGEST = re.compile(r"[0-9a-f]{32,128}")
+
+
+def _numbered(k):
+    """A name without its number, or None where it has none."""
+    k = str(k)
+    if _DIGEST.fullmatch(k):
+        return f"digest of {len(k)}"
+    return _NUMBER.sub("#", k) if _NUMBER.search(k) else None
+
+
 def diff_tree(x, m, y, path=""):
     """Differences between x and y that are not already there between x and m.
 
@@ -879,11 +915,12 @@ def diff_tree(x, m, y, path=""):
     if isinstance(x, dict) and isinstance(y, dict):
         if not isinstance(m, dict):
             return
-        # Names with a number that is not the same in the two base runs, such as a counter that never restarts
-        counted = {_NUMBER.sub("#", str(k)) for k in x.keys() ^ m.keys()}
+        # Names with a number that is not the same in the two base runs, such as a counter that never restarts, or that
+        # are the digest of something that varies
+        counted = {_numbered(k) for k in x.keys() ^ m.keys()} - {None}
         for k in list(x) + [k for k in y if k not in x]:
             p = f"{path}.{k}" if path else k
-            if counted and k not in x and _NUMBER.search(str(k)) and _NUMBER.sub("#", str(k)) in counted:
+            if counted and k not in x and _numbered(k) in counted:
                 continue
             if (k in m) != (k in x):
                 continue
@@ -1596,11 +1633,11 @@ def _keep_repeated(edits, other):
 
 def _id_shifts(A, N):
     """For each scenario, by how much an automatic id may have moved back and forward: the rows that head inserted in one
-    table less and more than base, up to there. Only on MySQL and MariaDB: PostgreSQL's sequences are pinned, SQLite's ids
-    go back with the rollback."""
-    if not any(s.ids_grow for s in N.values()):
+    table less and more than base, up to there. Only where rows leave a mark on the ids of later scenarios: MySQL, MariaDB,
+    and SQLite when the test's writes are not undone by a rollback. PostgreSQL's sequences are pinned."""
+    if not any(s.ids_grow for s in (*A.values(), *N.values())):
         return {}
-    rows = lambda s: Counter(sql_label(q.text) for q in s.sql if q.text[:6].upper() == "INSERT")
+    rows = lambda s: Counter(sql_label(q.text) for q in s.sql if s.ids_grow and q.text[:6].upper() == "INSERT")
     less, more, out = Counter(), Counter(), {}
     for k, a in A.items():
         if k not in N:

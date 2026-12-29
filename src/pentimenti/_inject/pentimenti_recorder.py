@@ -680,17 +680,22 @@ def _raw():
     return not getattr(_orm, "on", False)
 
 
-def _django_pg(self):
+def _django_ids(self, sql):
     db = self.db
     if db.vendor == "postgresql":
         _pin_sequences(db.connection, db.settings_dict.get("NAME") or db.alias)
     elif db.vendor == "mysql":
         _never_back()
+    elif db.vendor == "sqlite" and str(sql).lstrip()[:6].upper() == "INSERT":
+        # TestCase undoes what a test wrote, and the ids go back with it. TransactionTestCase empties the tables,
+        # and Django's keys (AUTOINCREMENT) go on from where they were.
+        if not any(getattr(block, "_from_testcase", True) for block in getattr(db, "atomic_blocks", ())):
+            _never_back()
 
 
 def _never_back():
-    """Says that the scenario uses a database whose automatic ids do not go back with a rollback, and cannot be pinned:
-    MySQL sets them with ALTER TABLE only, which commits the transaction the test is in."""
+    """Says that the rows this scenario inserts move the automatic ids of the scenarios after it, and that the ids cannot
+    be pinned: MySQL sets them with ALTER TABLE only, which commits the transaction the test is in."""
     if _current is not None:
         _current["ids_grow"] = True
 
@@ -701,7 +706,7 @@ def p_django_db(m):
 
         def wrapper(self, sql, *a, _orig=orig, _many=many, **k):
             try:
-                _django_pg(self)
+                _django_ids(self, sql)
                 a, k, effect = _sql_call(sql, a, k, _many)
                 spans, _spans.seen = getattr(_spans, "seen", None), []
                 if spans and effect is not None:
@@ -1720,7 +1725,12 @@ def p_click(m):
     _wrap(m.CliRunner, "invoke", after=after)
 
 
-_took = re.compile(r"\b\d+\.\d+(?= ?(?:s|sec|secs|seconds|ms|us|µs)\b)|\b\d+(?= ?(?:ms|us|µs)\b)")
+# With the spaces before it: `{took:6.2f}ms` writes fewer of them when the number is longer
+_took = re.compile(r" *\b(?:\d+\.\d+(?= ?(?:s|sec|secs|seconds|ms|us|µs)\b)|\d+(?= ?(?:ms|us|µs)\b))")
+
+
+def _untimed(text):
+    return _took.sub(lambda m: " <n>" if m[0][0] == " " and m.start() else "<n>", text)
 
 
 def p_logging(m):
@@ -1741,7 +1751,7 @@ def p_logging(m):
                     except Exception:
                         text = f"{msg} {args!r}"
                     exc = sys.exc_info()[0] if exc_info is True else type(exc_info) if isinstance(exc_info, BaseException) else None
-                    emit("log", f"{m.getLevelName(level).lower()} {self.name}", message=_took.sub("<n>", text),
+                    emit("log", f"{m.getLevelName(level).lower()} {self.name}", message=_untimed(text),
                          **({"exception": exc.__name__} if exc else {}))
         except Exception:
             pass
@@ -2131,6 +2141,16 @@ class _Hook:
         return spec
 
 
+class _Ourselves:
+    """Finds `import pentimenti` where the project's environment lacks it, as when the command runs through uvx.
+    Last in line: what the environment has comes first."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name == "pentimenti":
+            home = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            return importlib.util.spec_from_file_location(name, os.path.join(home, "__init__.py"), submodule_search_locations=[home])
+
+
 _done = set()
 
 
@@ -2293,6 +2313,7 @@ def install():
     _env_print()
     _add_calls()
     sys.meta_path.insert(0, _Hook())
+    sys.meta_path.append(_Ourselves())
     for name in list(PROBES):
         if name in sys.modules:
             probe(name, sys.modules[name])

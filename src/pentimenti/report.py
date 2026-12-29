@@ -218,7 +218,7 @@ def render(r, markdown=False, limit=12):
                    "Write a scenario that calls them, or add --all-tests to run every test anyway.")
     elif n and r.get("failing_base", 0) >= n and not r["fixed"]:
         out.append("Nothing was compared: every scenario fails on base, so the absence of changes means nothing. "
-                   "Run the tests on their own to see why.")
+                   + (f"The first one: {r['failing_why']}." if r.get("failing_why") else "Run the tests on their own to see why."))
     elif n and not r["effects"]:
         out.append(f"No change observed in {_plural(n, 'scenario')}, but they recorded no effect: "
                    "only whether each test passes was compared.")

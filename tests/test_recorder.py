@@ -178,7 +178,7 @@ def test_a_random_generator_made_without_a_seed_is_pinned_too(tmp_path):
     # random.Random() and Faker's own generator seed themselves from the system, not from os.urandom:
     # fake data made outside a scenario (Django's setUpClass) differed run to run (Baby Buddy)
     import os, subprocess, sys
-    inject = os.path.join(os.path.dirname(rec.__file__))
+    inject = os.path.dirname(rec.__file__)
     env = dict(os.environ, PYTHONPATH=inject, PENTIMENTI_OUT=str(tmp_path), PENTIMENTI_SEED="1")
     code = "import random; print(random.Random().random(), random.Random(5).random())"
     runs = {subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
@@ -455,3 +455,43 @@ def test_names_left_in_the_temporary_folder_do_not_run_out(tmp_path):
         (tmp_path / d).mkdir()
         first.append(subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**empty, "TMPDIR": str(tmp_path / d)}).stdout)
     assert first[0] == first[1] != ""       # where nothing was left, the names repeat
+
+
+def test_which_django_scenarios_move_the_ids_on_sqlite(tmp_path):
+    """TestCase takes them back with its rollback, TransactionTestCase empties the tables and the counters go on."""
+    pytest.importorskip("django")
+    (tmp_path / "test_it.py").write_text("""
+import django
+from django.conf import settings
+settings.configure(DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": "x.db"}})
+django.setup()
+from django.db import connection, transaction
+from django.test import TestCase, TransactionTestCase
+with connection.cursor() as c:
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, a INTEGER)")
+class Inside(TestCase):
+    def test_it(self):
+        with transaction.atomic(), connection.cursor() as c:
+            c.execute("INSERT INTO t (a) VALUES (1)")
+class Real(TransactionTestCase):
+    def test_it(self):
+        with transaction.atomic(), connection.cursor() as c:
+            c.execute("INSERT INTO t (a) VALUES (1)")
+    def test_reads(self):
+        with connection.cursor() as c:
+            c.execute("SELECT a FROM t")
+""")
+    out = tmp_path / "out"
+    out.mkdir()
+    inject = os.path.dirname(rec.__file__)
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pentimenti_pytest", "test_it.py"], cwd=tmp_path, capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": inject, "PENTIMENTI_OUT": str(out), "PENTIMENTI_SEED": "1"})
+    got = {d["scenario"].split("::", 1)[1]: d.get("ids_grow", False) for f in out.glob("*.jsonl") for d in map(json.loads, f.open())}
+    assert got == {"Inside::test_it": False, "Real::test_it": True, "Real::test_reads": False}, r.stdout
+
+
+def test_an_elapsed_time_padded_to_a_width():
+    """`{took:6.2f}ms` writes a space less when the number is a digit longer."""
+    assert rec._untimed("  5.21ms / 12 queries") == rec._untimed(" 10.21ms / 12 queries") == "<n>ms / 12 queries"
+    assert rec._untimed("took   5 ms") == rec._untimed("took 100 ms") == "took <n> ms"
+    assert rec._untimed("a  3 b") == "a  3 b"
