@@ -2,7 +2,6 @@
 
 What differs between the two base runs changes by itself and is never reported.
 """
-import difflib
 import json
 import re
 from collections import Counter, defaultdict
@@ -40,7 +39,7 @@ class Edit:
 
     def as_dict(self):
         return dict(kind=self.kind, title=self.title, before=self.before, after=self.after,
-                    count=self.count, scenarios=sorted(self.scenarios), shown_in=self.shown_in,
+                    count=self.count, scenarios=sorted(self.scenarios), shown_in=self.shown_in, read=self.is_read,
                     values_differ_between_scenarios=self.varies)
 
 
@@ -1003,14 +1002,73 @@ def _from_threads(effects):
     return {k for k, t in threads.items() if len(t) > 1}
 
 
+def _alike(x, y):
+    """How many fields two effects share, counting a field that holds others by the part of them that is the same."""
+    if isinstance(x, dict) and isinstance(y, dict):
+        keys = x.keys() | y.keys()
+        return sum(_alike(x[k], y[k]) for k in keys if k in x and k in y) / len(keys) if keys else 1
+    return x == y
+
+
+def _align_alike(a, b, key):
+    """As `align`, but where one side has more of a key than the other, the ones paired are those most alike, in order: an
+    email added before another is the new one, not the other with everything changed and the other again."""
+    # What an outside server answers says nothing of which call it is
+    tree = lambda e: {k: v for k, v in e.tree.items() if k != "status"} if e.kind == "http" and not _HERE.match(e.name) else e.tree
+    groups = defaultdict(lambda: ([], []))
+    for side, effects in enumerate((a, b)):
+        for e in effects:
+            groups[key(e)][side].append(e)
+    chosen = {}
+    for x, y in groups.values():
+        few, many = (x, y) if len(x) < len(y) else (y, x)
+        if not few or len(few) == len(many):
+            continue
+        start = 0
+        while start < len(few) and tree(few[start]) == tree(many[start]):
+            start += 1
+        end = 0
+        while end < len(few) - start and tree(few[-1 - end]) == tree(many[-1 - end]):
+            end += 1
+        f, m = few[start:len(few) - end], many[start:len(many) - end]
+        if not f or len(f) * len(m) > 40000:
+            places = range(len(f))
+        else:
+            gap = len(m) - len(f)               # the i-th of the few can only go with the i-th to the i+gap-th of the many
+            tf, tm = [tree(e) for e in f], [tree(e) for e in m]
+            best, take = [0] * (gap + 1), []
+            for i in range(len(f) - 1, -1, -1):
+                row, took = [0] * (gap + 1), [False] * (gap + 1)
+                for g in range(gap, -1, -1):
+                    here = _alike(tf[i], tm[i + g]) + best[g]
+                    took[g] = g == gap or here >= row[g + 1]
+                    row[g] = here if took[g] else row[g + 1]
+                best = row
+                take.append(took)
+            places, g = [], 0
+            for i, took in enumerate(reversed(take)):
+                while not took[g]:
+                    g += 1
+                places.append(i + g)
+        matched = list(zip(few[:start], many)) + [(f[i], m[j]) for i, j in enumerate(places)] \
+            + (list(zip(few[-end:], many[-end:])) if end else [])
+        for one, other in matched:
+            if few is y:
+                one, other = other, one
+            chosen[id(one)] = chosen[id(other)] = id(one)
+        for e in many:
+            chosen.setdefault(id(e), ("alone", id(e)))
+    return align(a, b, lambda e: chosen.get(id(e)) or key(e))
+
+
 def pair_others(a, b):
     p0, mixed = [], _from_threads(a) | _from_threads(b)
     if mixed:       # equal ones first, whatever their place
         p0, ra, rb = align([e for e in a if (e.kind, e.loose) in mixed], [e for e in b if (e.kind, e.loose) in mixed], _same)
         paired = {id(e) for p in p0 for e in p}
         a, b = ([e for e in x if id(e) not in paired] for x in (a, b))
-    p1, ra, rb = align(a, b, lambda e: (e.kind, e.name))
-    p2, ra, rb = align(ra, rb, lambda e: (e.kind, e.loose))
+    p1, ra, rb = _align_alike(a, b, lambda e: (e.kind, e.name))
+    p2, ra, rb = _align_alike(ra, rb, lambda e: (e.kind, e.loose))
     return p0 + _reordered(p1) + p2, ra, rb
 
 
@@ -1555,9 +1613,25 @@ def _id_shifts(A, N):
     return out
 
 
-def compare(base, again, head, repeat=None):
+def _set_aside(edits, rules):
+    """The changes that the project asked not to count, by rule, and the others. A test that now fails is never one."""
+    kept, out = [], []
+    for e in edits:
+        rule = next((r for r in rules if _matches(r["where"], e.title)), None)
+        if rule is None:
+            kept.append(e)
+            continue
+        got = next((x for x in out if x["where"] == rule["where"]), None)
+        if got is None:
+            out.append(got := dict(rule, titles=[], scenarios=set()))
+        got["titles"].append(e.title)
+        got["scenarios"] |= e.scenarios
+    return kept, [dict(x, titles=sorted(set(x["titles"])), scenarios=sorted(x["scenarios"])) for x in out]
+
+
+def compare(base, again, head, repeat=None, ignore=()):
     """Each argument maps scenario name to its raw record. Returns the report data. `repeat` is a second run of head:
-    a change that it does not show too is set aside."""
+    a change that it does not show too is set aside. `ignore` holds the project's own rules, each with `where` and `why`."""
     other = compare(base, again, repeat) if repeat else None
     polled = _asked_until_ready(base, again)
     A, B, N = ({k: Scenario(v, polled) for k, v in d.items()} for d in (base, again, head))
@@ -1595,7 +1669,9 @@ def compare(base, again, head, repeat=None):
         compare_masked(name, a, b, n, edits)
     restless = _drop_restless(waver, edits, by_chance)
     once = _keep_repeated(edits, other) if other else {}
-    touched = {s for e in edits.by_key.values() for s in e.scenarios}
+    every = edits.list()
+    kept, ignored = _set_aside(every, ignore)
+    touched = {s for e in kept for s in e.scenarios}
     # Scenarios that ran on head only, or that now pass, went further than on base: they can leave data
     # behind for the ones after them, when they share a database.
     order = {k: i for i, k in enumerate(N)}
@@ -1604,15 +1680,15 @@ def compare(base, again, head, repeat=None):
     # what follows from the code, not from the data: the shape of a response, a statement or call that now runs
     shape = re.compile(r": (new field|field removed|new column) | (now also|no longer) (runs|happens)$")
     after = [] if first is None else list(dict.fromkeys(
-        e.title for e in edits.list() if not e.is_read and not shape.search(e.title) and e.scenarios - further
+        e.title for e in kept if not e.is_read and not shape.search(e.title) and e.scenarios - further
         and min(order.get(s, -1) for s in e.scenarios - further) > first))
-    risks = find_risks(A, B, N, edits.list(), edits.opened)
+    risks = find_risks(A, B, N, every, edits.opened)
     return dict(scenarios=len(A) - len(uncollected), effects=sum(a.size for a in A.values()), changed=len(touched),
                 broken=broken, mock_gone=mock_gone, after_further=after, further=len(further), uncollected=uncollected,
-                head_only=sorted(k for k in N if k not in A), fixed=fixed, fixed_why=fixed_why, missing=missing, edits=edits.list(), outside=edits.outside, restless=restless, once=once,
+                head_only=sorted(k for k in N if k not in A), fixed=fixed, fixed_why=fixed_why, missing=missing, edits=kept, ignored=ignored, outside=edits.outside, restless=restless, once=once,
                 moved={k: n for k, n in moved.items() if not (k in waver and k.startswith(_QUIET))},      # those are in restless
                 opened=sorted(edits.opened), opened_how=edits.opened, risks=risks,
-                expectations=check_expectations(A, N, edits.list(), broken, fixed, missing))
+                expectations=check_expectations(A, N, every, broken, fixed, missing, {id(e) for e in every} - {id(e) for e in kept}))
 
 
 def _titles(edits, most=4):
@@ -1635,8 +1711,9 @@ def _names(sc):
         {q.text for q in sc.sql}
 
 
-def check_expectations(A, N, edits, broken, fixed, missing):
-    """Each declared expectation against what was observed. Facts only: changed or not, and where."""
+def check_expectations(A, N, edits, broken, fixed, missing, aside=frozenset()):
+    """Each declared expectation against what was observed. Facts only: changed or not, and where. The changes in `aside`,
+    which a rule of the project ignores, can meet a declared change and do not break a declared `same`."""
     out = []
     order = list(A)                                     # the order the scenarios ran in
     writers = {s for e in edits if not e.is_read for s in e.scenarios}
@@ -1647,6 +1724,8 @@ def check_expectations(A, N, edits, broken, fixed, missing):
         where = (x.get("where") or "").lower()
         # A read has no outside effect: it counts only when `where` names it.
         mine = [e for e in edits if name in e.scenarios and (not e.is_read or where)]
+        if x["what"] == "same":
+            mine = [e for e in mine if id(e) not in aside]
         hits = [e for e in mine if _matches(where, e.title)] if where else mine
         status = name in {b for b, _ in broken} or name in fixed
         if name in missing or name not in A:

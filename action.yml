@@ -14,7 +14,7 @@ inputs:
     description: "Test files to run on both versions, separated by spaces. Default, the project's tests."
     default: ""
   command:
-    description: "Test command, as after `--` on the command line. Default, `python -m pytest -q`."
+    description: "Test command, as after `--` on the command line. Default, the one in `[tool.pentimenti]` of pyproject.toml, or `python -m pytest -q`."
     default: ""
   args:
     description: "Other pentimenti options, such as `--cwd backend --copy .env`."

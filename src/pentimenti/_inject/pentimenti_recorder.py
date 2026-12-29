@@ -1991,6 +1991,116 @@ PROBES = {
 }
 
 
+# ------------------------------------------------------------ calls the project asks to watch
+CALLS = json.loads(os.environ.get("PENTIMENTI_CALLS") or "[]")
+
+
+def _note_call(target, why=""):
+    try:
+        with open(os.path.join(OUT, f"{os.getpid()}.calls"), "a", encoding="utf8") as f:
+            f.write(json.dumps([target, why]) + "\n")
+    except OSError:
+        pass
+
+
+def _told(v):
+    """An argument as it is recorded. The repr of a Django query runs it: its SQL says as much, and asks nothing."""
+    if hasattr(type(v), "_fetch_all") and hasattr(v, "query"):
+        try:
+            return f"<{type(v).__name__} {v.query}>"
+        except Exception:
+            return f"<{type(v).__name__}>"
+    if type(v) in (list, tuple):
+        return [_told(x) for x in v]
+    if type(v) is dict:
+        return {k: _told(x) for k, x in v.items()}
+    return v
+
+
+def _watched(name, f, method):
+    """f, noting its arguments by name at each call."""
+    import functools
+    import inspect
+    try:
+        sig = inspect.signature(f)
+    except (TypeError, ValueError):         # some functions written in C do not say
+        sig = None
+
+    def note(a, k):
+        try:
+            if sig is None:
+                fields = {"args": list(a[method:]), **k}
+            else:
+                got = sig.bind(*a, **k)
+                got.apply_defaults()
+                fields = dict(list(got.arguments.items())[method:])
+                for p in sig.parameters.values():
+                    if p.kind is p.VAR_KEYWORD:
+                        fields.update(fields.pop(p.name, {}))
+            emit("call", name, **{(n + "=" if n in ("kind", "ident") else n): _sealed(_told(v)) if _is_secret(n) else _told(v)
+                                 for n, v in fields.items()})
+        except Exception:
+            pass                            # wrong arguments: the function itself says so
+
+    if inspect.iscoroutinefunction(f):
+        @functools.wraps(f)
+        async def wrapper(*a, **k):
+            note(a, k)
+            return await f(*a, **k)
+    else:
+        @_unseen
+        def wrapper(*a, **k):
+            note(a, k)
+            return f(*a, **k)
+        functools.update_wrapper(wrapper, f)
+    return wrapper
+
+
+def _watch_call(target, module):
+    import inspect
+    path = target.partition(":")[2].split(".")
+    owner = module
+    try:
+        for part in path[:-1]:
+            owner = getattr(owner, part)
+        f = getattr(owner, path[-1])
+        if isinstance(f, type):             # to call a class is to make one: the class itself must stay what it is
+            owner, last = f, "__init__"
+        else:
+            last = path[-1]
+        raw = next((vars(c)[last] for c in getattr(owner, "__mro__", (owner,)) if last in vars(c)), getattr(owner, last))
+        inner, in_class = getattr(raw, "__func__", raw), isinstance(owner, type)
+        # A task, a cached function or another object that can be called has more to it, which a function in its place would lose
+        if not (inspect.isfunction(inner) or inspect.isbuiltin(inner) or type(inner).__name__ == "cython_function_or_method"
+                or last == "__init__"):
+            return _note_call(target, f"it is not a plain function but an object of type {type(inner).__name__}")
+        static = isinstance(raw, staticmethod)
+        new = _watched(".".join(path), inner, int(in_class and not static))
+        setattr(owner, last, type(raw)(new) if isinstance(raw, (staticmethod, classmethod)) else new)
+        _note_call(target)
+    except AttributeError as e:
+        # Python's own words speak of a circular import, since the module is only just ready
+        _note_call(target, f"{getattr(owner, '__name__', owner)} has no {e.name}" if getattr(e, "name", None) else str(e)[:200])
+    except TypeError:
+        _note_call(target, "it belongs to a class written in C, which cannot be changed")
+    except Exception as e:
+        _note_call(target, repr(e)[:200])
+
+
+def _add_calls():
+    """A probe for each module named, after the one it already has."""
+    for target in CALLS:
+        name = target.partition(":")[0]
+        was = PROBES.get(name)
+
+        def both(module, was=was, target=target):
+            if was:
+                was(module)
+            _watch_call(target, module)
+
+        PROBES[name] = both
+
+
 class _Hook:
     """Applies a probe right after its module is first imported."""
 
@@ -2040,6 +2150,18 @@ SKIP = ("__pycache__", ".pytest_cache", ".pyc", "/dev/", "/proc/", ".coverage")
 _SECRET = ("token", "secret", "passw", "key", "auth", "cred", "cookie", "session")
 
 
+def _is_secret(name):
+    return any(w in name.lower() for w in _SECRET)
+
+
+def _sealed(v):
+    """A fingerprint: enough to tell that a secret is another one."""
+    import hashlib
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    return "sha1:" + hashlib.sha1(str(_plain(v)).encode("utf8", "surrogateescape")).hexdigest()[:8]
+
+
 def _env(env):
     """The variables the code sets for a process: those it inherits unchanged are not its doing.
     Values that look like secrets become fingerprints."""
@@ -2049,8 +2171,7 @@ def _env(env):
         k, v = os.fsdecode(k), os.fsdecode(v) if isinstance(v, bytes) else str(v)
         if os.environ.get(k) == v:
             continue
-        secret = any(w in k.lower() for w in _SECRET)
-        out[k] = "sha1:" + hashlib.sha1(v.encode(errors="surrogateescape")).hexdigest()[:8] if secret else v
+        out[k] = "sha1:" + hashlib.sha1(v.encode(errors="surrogateescape")).hexdigest()[:8] if _is_secret(k) else v
     return out
 
 
@@ -2170,6 +2291,7 @@ def install():
     _watch_lines()
     _map_code()
     _env_print()
+    _add_calls()
     sys.meta_path.insert(0, _Hook())
     for name in list(PROBES):
         if name in sys.modules:

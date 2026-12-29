@@ -2,7 +2,7 @@
 import re
 import textwrap
 
-NAMES = dict(response="Responses", cli="Command line", write="Database writes", email="Email", http="Outgoing HTTP", mock="Mocked calls",
+NAMES = dict(response="Responses", cli="Command line", write="Database writes", email="Email", http="Outgoing HTTP", mock="Mocked calls", call="Watched calls",
              socket="Connections the app opens itself", task="Queued tasks", redis="Redis", aws="AWS calls", session="Sessions",
              file="Files", process="Processes", log="Logs")
 
@@ -397,6 +397,10 @@ def render(r, markdown=False, limit=12):
     if hosts:
         out.append(f"Note: the status of a call to {', '.join(hosts[:3])} changed. If the call reached the real server, "
                    "it may answer differently on its own (rate limits, outages): check before blaming the code.")
+    for x in r.get("ignored") or []:
+        k = len(x["titles"])
+        out.append(f"Note: {_plural(k, 'change')} in {_plural(len(x['scenarios']), 'scenario')} not counted, by the project's own rule "
+                   f"{x['where']!r} ({_short(x['why'], 120)}): " + ", ".join(x["titles"][:3]) + (f" and {k - 3} more" if k > 3 else "") + ".")
     once = r.get("once") or {}
     if once:
         out.append(f"Note: {_plural(len(once), 'change')} not counted, because a second run of the new version did not show "

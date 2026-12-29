@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from . import __version__, cache, freshdb
+from . import __version__, cache, config, demo, freshdb
 from .compare import compare
 from .select import changed_functions, hunks, pick
 from .report import render
@@ -170,6 +170,22 @@ def tests_used(v, head):
     return parts
 
 
+def _text_in(v, f, rev):
+    """The text of a file in a version (None: the working files), or None if it has none there."""
+    if rev is None:
+        try:
+            return open(os.path.join(v.root, f), encoding="utf8").read()
+        except (OSError, UnicodeDecodeError):
+            return None
+    r = subprocess.run(["git", "show", f"{rev}:{f}"], cwd=v.root, capture_output=True)
+    return r.stdout.decode(errors="replace") if r.returncode == 0 else None
+
+
+def _only_our_table(v, f, base, head):
+    """The change to a pyproject.toml touches [tool.pentimenti] alone: neither the app nor its packages change."""
+    return os.path.basename(f) == config.FILE and config.others(_text_in(v, f, base)) == config.others(_text_in(v, f, head))
+
+
 def functions_changed(v, base, head):
     """The functions whose body the change edits, or why every test must run."""
     args = ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", base] + ([head] if head else [])
@@ -183,20 +199,10 @@ def functions_changed(v, base, head):
     if v.tests == "base":
         # Both versions run base's tests: what the change does to them never runs.
         changes = {f: h for f, h in changes.items() if not TEST.search(f)}
-
-    def read(f, side):
-        if side == "head" and head is None:
-            try:
-                return open(os.path.join(v.root, f), encoding="utf8").read()
-            except (OSError, UnicodeDecodeError):
-                return None
-        rev = base if side == "base" else head
-        r = subprocess.run(["git", "show", f"{rev}:{f}"], cwd=v.root, capture_output=True)
-        return r.stdout.decode(errors="replace") if r.returncode == 0 else None
-
+    changes = {f: h for f, h in changes.items() if not _only_our_table(v, f, base, head)}
     if not changes:
         return set(), "the two versions do not differ"
-    return changed_functions(changes, read)
+    return changed_functions(changes, lambda f, side: _text_in(v, f, base if side == "base" else head))
 
 
 DEPS = re.compile(r"(^|/)(pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.(txt|in)|[^/]*\.lock|Pipfile|constraints[^/]*\.txt)$")
@@ -208,7 +214,7 @@ def changed_deps(v, base, head):
     if head is None:
         tracked = set(lines(git("ls-files", "-z", cwd=v.root)))
         names += [f for f in v.files(None) if f not in tracked]
-    return sorted({f for f in names if DEPS.search(f)})
+    return sorted({f for f in names if DEPS.search(f) and not _only_our_table(v, f, base, head)})
 
 
 def added_tests(v, base, head):
@@ -427,7 +433,12 @@ def run(v, cwd, cmd, out, seed, clock, watch, timeout, verbose, extra=None, allo
         tail = "" if verbose else open(log, errors="replace").read()[-1500:]
         raise Stop(f"no test ran (exit code {r.returncode}). Output:\n{tail}"
                    + (_first_steps(v, cmd, r.returncode, tail) or _left_out(v)))
-    meta = {"env": next((open(p, errors="replace").read() for p in sorted(glob.glob(os.path.join(out, "*.env")))), None),
+    calls = {}
+    for p in glob.glob(os.path.join(out, "*.calls")):
+        for l in open(p, encoding="utf8"):
+            name, why = json.loads(l)
+            calls[name] = why if calls.get(name) != "" else ""      # "" is watched
+    meta = {"calls": calls, "env": next((open(p, errors="replace").read() for p in sorted(glob.glob(os.path.join(out, "*.env")))), None),
             "map": merge_maps(glob.glob(os.path.join(out, "*.map"))),
             "nomap": next((open(p, errors="replace").read() for p in glob.glob(os.path.join(out, "*.nomap"))), None),
             "autovacuum": any(open(p, errors="replace").read().strip() == "on" for p in glob.glob(os.path.join(out, "*.pg")))}
@@ -463,6 +474,42 @@ def _keep(folder, runs):
             f.writelines(json.dumps({"scenario": k, **d}, ensure_ascii=False) + "\n" for k, d in scenarios.items())
 
 
+def _rules(root, base, head, folder, conf, notes):
+    """The ignore rules of the old version: were they the new one's, a change could hide itself. Says what the change does to
+    the table."""
+    if folder is None:
+        return []               # no table here, or --no-config
+    path = os.path.relpath(os.path.join(folder, config.FILE), os.path.realpath(root))
+
+    def of(rev):
+        text = git("show", f"{rev}:{path}", cwd=root, check=False).decode(errors="replace")
+        try:
+            return config.table(text, path) or {}
+        except config.Bad:
+            return {}           # an old version may hold a mistake: the one in use was checked
+
+    old, new = of(base), of(head) if head else conf
+    rules = lambda t: t.get("ignore", [])
+    if rules(old) != rules(new):
+        notes.append(f"the change edits the ignore rules of {path}. The old version's were used, so that a change cannot hide itself.")
+    edited = sorted(k for k in old.keys() | new.keys() if k != "ignore" and old.get(k) != new.get(k)) if old else []
+    if edited:
+        notes.append(f"the change edits {', '.join(edited)} in [tool.pentimenti] of {path}, which says how this check runs.")
+    return rules(old)
+
+
+def _unwatched(asked, base, head):
+    """What `watch` names and was not recorded, with the reason."""
+    out = []
+    for w in asked:
+        b, h = base.get(w, "its module was not imported"), head.get(w, "its module was not imported")
+        if b and h:
+            out.append(f"{w} was not watched: {h}.")
+        elif b or h:
+            out.append(f"{w} was watched on {'head' if b else 'base'} only: on {'base' if b else 'head'}, {b or h}.")
+    return out
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd = []
@@ -471,17 +518,17 @@ def main(argv=None):
         argv, cmd = argv[:i], argv[i + 1:]
     p = argparse.ArgumentParser(prog="pentimenti", description="Show what a change makes your app do differently.",
                                 usage="pentimenti [BASE] [HEAD] [options] [-- COMMAND]")
-    p.add_argument("base", nargs="?", default="HEAD", help="version to compare against (default: HEAD)")
+    p.add_argument("base", nargs="?", help="version to compare against (default: HEAD)")
     p.add_argument("head", nargs="?", help="version to check (default: your working files, uncommitted changes included)")
     p.add_argument("-s", "--scenario", action="append", default=[], metavar="FILE",
                    help="test file to run on both versions instead of the whole suite; repeatable")
     p.add_argument("--tests", choices=["base", "head"], help="whose tests to run (default: base, or head with --scenario)")
     p.add_argument("--copy", action="append", default=[], metavar="PATH", help="ignored file the app needs, such as .env")
-    p.add_argument("--cwd", default=".", help="folder of the app inside the repository")
+    p.add_argument("--cwd", help="folder of the app inside the repository")
     p.add_argument("--json", metavar="FILE", help="also write the full result as JSON")
     p.add_argument("--markdown", action="store_true", help="print Markdown, for a pull request comment")
-    p.add_argument("--limit", type=int, default=12, help="changes shown per section")
-    p.add_argument("--timeout", type=int, default=1800, help="seconds allowed for each run")
+    p.add_argument("--limit", type=int, help="changes shown per section (default: 12)")
+    p.add_argument("--timeout", type=int, help="seconds allowed for each run (default: 1800)")
     p.add_argument("--fail-on-change", action="store_true", help="exit with 1 when behaviour changed")
     p.add_argument("--fail-on-risk", action="store_true",
                    help="exit with 1 when the report lists a risk (a route open without credentials, a new host, ...)")
@@ -495,9 +542,15 @@ def main(argv=None):
     p.add_argument("--fresh-db", action="append", default=[], metavar="URL",
                    help="PostgreSQL database the tests use, emptied before each run (postgresql://user:password@host/name). "
                         "pentimenti creates it, and refuses one it did not create; repeatable")
+    p.add_argument("--watch", action="append", default=[], metavar="MODULE:FUNCTION",
+                   help="also record the calls to this function, such as billing.gateway:Gateway.charge; repeatable")
+    p.add_argument("--no-config", action="store_true", help="leave out [tool.pentimenti] of pyproject.toml")
+    p.add_argument("--demo", action="store_true", help="show what pentimenti does, on a small app made for it")
     p.add_argument("--verbose", action="store_true", help="show the output of the tests")
     p.add_argument("--version", action="version", version=__version__)
     o = p.parse_args(argv)
+    if o.demo:
+        return demo.run(main)
     v = None
     say = lambda s: print(s, file=sys.stderr, flush=True)
     try:
@@ -507,6 +560,30 @@ def main(argv=None):
             raise Stop("this folder is not in a git repository. pentimenti compares two versions of a project kept in git: "
                        "run it from inside one")
         rel = lambda f: os.path.relpath(os.path.realpath(f), os.path.realpath(root))
+        folder, conf = (None, {}) if o.no_config else config.find(here, root)
+        notes = []
+        if conf:
+            for k in ("base", "tests", "limit", "timeout"):         # what is typed wins over what the project keeps
+                if k in conf and getattr(o, k) is None:
+                    setattr(o, k, conf[k])
+            if o.cwd is None:
+                o.cwd = os.path.join(folder, conf.get("cwd", "."))
+            for f in conf.get("copy", []):
+                if os.path.exists(os.path.join(folder, f)):
+                    o.copy.append(os.path.join(folder, f))
+                else:
+                    notes.append(f"{f}, which {config.FILE} says to copy, is not here.")
+            o.fresh_db += [u for u in conf.get("fresh-db", []) if u not in o.fresh_db]
+            o.watch += [w for w in conf.get("watch", []) if w not in o.watch]
+            o.confirm, o.all_tests = o.confirm or conf.get("confirm", False), o.all_tests or conf.get("all-tests", False)
+            o.fail_on_risk, o.fail_on_change = o.fail_on_risk or "risk" in conf["fail-on"], o.fail_on_change or "change" in conf["fail-on"]
+            cmd = cmd or config.command(conf, folder)
+        for k, usual in (("base", "HEAD"), ("cwd", "."), ("limit", 12), ("timeout", 1800)):
+            if getattr(o, k) is None:
+                setattr(o, k, usual)
+        for w in o.watch:
+            if not re.fullmatch(r"[\w.]+:[\w.]+", w):
+                raise Stop(f"--watch takes module:function or module:Class.method, not {w!r}")
         cwd = rel(os.path.join(here, o.cwd))
         for f in o.scenario + o.copy:
             if not os.path.exists(f):
@@ -522,6 +599,7 @@ def main(argv=None):
         if not head and not o.scenario and not git("status", "--porcelain", cwd=root) and base == resolve("HEAD"):
             say("Note: there are no uncommitted changes, so the two versions are the same. "
                 "To see what a branch changes, name the version it started from: pentimenti main")
+        rules = _rules(root, base, head, folder, conf, notes)
         scen = [rel(f) for f in o.scenario]
         v = Versions(root, base, head, o.tests or ("head" if scen else "base"), scen, [rel(f) for f in o.copy])
         cmd = cmd or detect(root, cwd)
@@ -547,7 +625,7 @@ def main(argv=None):
                 # The second base run starts ten seconds later, so that what depends on the clock shows that it does.
                 # One second would not do: a test a second faster gives the same second, and the value looks fixed.
                 return run(v, cwd, list(cmd), os.path.join(v.tmp, f"run{n}"), seed, clock + 10 * (seed == "2"), w, o.timeout, o.verbose,
-                           extra, allow_empty=bool(extra and "PENTIMENTI_SKIP" in extra))
+                           {**(extra or {}), **({"PENTIMENTI_CALLS": json.dumps(o.watch)} if o.watch else {})}, allow_empty=bool(extra and "PENTIMENTI_SKIP" in extra))
             except Stop as e:
                 new = [a for a in cmd[1:] if rev == base and v.tests == "base" and only_on_head(root, cwd, a, base, head)]
                 if not new:
@@ -556,7 +634,7 @@ def main(argv=None):
                            "Add --tests head to run the new tests on both versions.") from e
 
         use_cache, choose = not o.no_cache, not o.all_tests and not scen
-        kmap = cache.key("map", recorder_version(), base, cwd, cmd, v.tests, tests_used(v, head), o.fresh_db)
+        kmap = cache.key("map", recorder_version(), base, cwd, cmd, v.tests, tests_used(v, head), o.fresh_db, *([o.watch] if o.watch else []))
         functions, why = functions_changed(v, base, head) if choose else (set(), None)
         kept_map = cache.load(kmap) if use_cache and choose else None
         test_map = kept_map
@@ -602,13 +680,13 @@ def main(argv=None):
                 if learn and two[3]["map"] is not None:
                     cache.save(kmap, two[3]["map"])
             if use_cache:
-                cache.save(kbase, {"runs": [one[0], two[0]], "env": one[3]["env"], "at": cache.now()})
+                cache.save(kbase, {"runs": [one[0], two[0]], "env": one[3]["env"], "calls": one[3]["calls"], "at": cache.now()})
             return [one, two]
 
         if kept:
             reused = cache.age(cache.now() - kept["at"])
             say(f"[1-2/3] base: reusing the runs made {reused} ago (--no-cache runs them again)")
-            got = [(d, None, "", {"env": kept["env"]}) for d in kept["runs"]]
+            got = [(d, None, "", {"env": kept["env"], "calls": kept.get("calls", {})}) for d in kept["runs"]]
         else:
             reused, got = None, base_runs()
         got.append(go("[3/3] running head", head, "1", wfile, extra, n=2))
@@ -617,10 +695,10 @@ def main(argv=None):
             reused, got = None, base_runs() + [got[2]]
         if o.keep_recordings:
             _keep(os.path.join(here, o.keep_recordings), [g[0] for g in got[:3]])
-        r = compare(got[0][0], got[1][0], got[2][0])
+        r = compare(got[0][0], got[1][0], got[2][0], ignore=rules)
         if o.confirm and r["edits"]:
             twice = go("[confirm] running head again, to set aside what does not repeat", head, "1", None, extra, n=3)
-            r = compare(got[0][0], got[1][0], got[2][0], twice[0])
+            r = compare(got[0][0], got[1][0], got[2][0], twice[0], ignore=rules)
         r["selection"], r["reused"] = selection, reused
         r["autovacuum"] = got[2][3].get("autovacuum", False)
         r["base"] = base[:9]
@@ -637,7 +715,7 @@ def main(argv=None):
         if unread:
             r["unseen"]["unread"] = unread
             r["unseen"]["python"] = "%d.%d" % sys.version_info[:2]
-        r["warnings"] = []
+        r["warnings"] = notes + _unwatched(o.watch, got[0][3]["calls"], got[2][3]["calls"])
         if not any("time_machine" in g for g in [subprocess.run(
                 [cmd[0] if "python" in os.path.basename(cmd[0]) else sys.executable, "-c", "import time_machine; print('time_machine')"],
                 capture_output=True, text=True).stdout]):
@@ -673,14 +751,14 @@ def main(argv=None):
         print(render(r, o.markdown, o.limit), end="")
         if o.json:
             with open(os.path.join(here, o.json), "w", encoding="utf8") as f:
-                json.dump({**r, "edits": [e.as_dict() for e in r["edits"]]}, f, indent=1, ensure_ascii=False)
+                json.dump({"schema": 1, "pentimenti": __version__, **r, "edits": [e.as_dict() for e in r["edits"]]}, f, indent=1, ensure_ascii=False)
         if not r["scenarios"] and (r.get("uncollected") or (selection or {}).get("ran") == 0):
             return 2
         if r["scenarios"] and not r["edits"] and not r["fixed"] and bad >= r["scenarios"]:
             return 2        # a green result here would mean nothing
         unmet = any(not x["ok"] for x in r["expectations"])
         return 1 if unmet or (o.fail_on_risk and r["risks"]) or (o.fail_on_change and (any(not e.is_read for e in r["edits"]) or r["broken"])) else 0
-    except (Stop, freshdb.Refused) as e:
+    except (Stop, freshdb.Refused, config.Bad) as e:
         say(f"pentimenti: {e}")
         return 2
     except KeyboardInterrupt:

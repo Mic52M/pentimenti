@@ -3,6 +3,7 @@ import json
 import pytest
 from pentimenti.compare import compare
 from pentimenti.normalize import norm
+from pentimenti.report import render
 
 
 def rec(*effects, ok=True):
@@ -1397,3 +1398,54 @@ def test_a_time_that_is_the_same_as_before_did_not_change():
         return d
     first = run(1000, 1798110000, "2026-12-24T11:05:00+00:00")
     assert not compare(first, run(1300, 1798110010, "2026-12-24T11:10:00+00:00"), run(1600, 1798110000, "2026-12-24T11:05:00+00:00"))["edits"]
+
+
+def _mail(to, subject):
+    return "email", "email", {"subject": subject, "to": [to], "sender": "s", "body": "b"}
+
+
+def test_an_email_added_before_another_is_the_new_one():
+    a, n = rec(_mail("ada@x", "Your order")), rec(_mail("partner@y", "New order"), _mail("ada@x", "Your order"))
+    assert titles(a, a, n) == ['email to partner@y "New order" now also happens']
+    assert titles(n, n, a) == ['email to partner@y "New order" no longer happens']
+
+
+def test_an_email_added_before_one_that_changes():
+    a, n = rec(_mail("ada@x", "Total 3.30")), rec(_mail("partner@y", "New order"), _mail("ada@x", "Total 3.3"))
+    assert sorted(titles(a, a, n)) == ['email to ada@x "Total 3.30": subject', 'email to partner@y "New order" now also happens']
+
+
+def test_calls_to_one_address_are_paired_by_what_they_send():
+    call = lambda **body: ("http", "POST pay.example/charge", {"status": 200, "body": json.dumps(body)})
+    a = rec(call(user="ada", total=1), call(user="bob", total=2), call(user="cy", total=3))
+    n = rec(call(user="ada", total=1), call(user="fee", total=9), call(user="bob", total=7), call(user="cy", total=3))
+    got = {e.title: (e.before, e.after) for e in compare(a, a, n)["edits"]}
+    assert got.pop("POST pay.example/charge now also happens")[1].count("fee") == 1
+    assert list(got.values()) == [("2", "7")]
+
+
+IGNORE = [{"where": "GET /x: lucky", "why": "drawn at random"}]
+
+
+def test_an_ignored_change_is_set_aside_and_told():
+    a, n = rec(resp("/x", {"lucky": 1, "fixed": 1})), rec(resp("/x", {"lucky": 2, "fixed": 9}))
+    r = compare(a, a, n, ignore=IGNORE)
+    assert [e.title for e in r["edits"]] == ["GET /x: fixed"]
+    assert r["ignored"] == [{**IGNORE[0], "titles": ["GET /x: lucky"], "scenarios": ["t"]}]
+    assert "1 change in 1 scenario not counted, by the project's own rule 'GET /x: lucky' (drawn at random): GET /x: lucky." in render({**r, "base": "a", "head": "b"})
+    assert compare(a, a, a, ignore=IGNORE)["ignored"] == []
+
+
+def test_a_rule_hides_no_failure_and_no_risk():
+    a, n = rec(_mail("ada@x", "Hi")), rec(_mail("eve@y", "Hi"))
+    r = compare(a, a, n, ignore=[{"where": "email to", "why": "noisy"}])
+    assert not r["edits"] and [x["what"] for x in r["risks"]] == ["emails a new recipient: eve@y"]
+    assert compare(a, a, rec(_mail("ada@x", "Hi"), ok=False), ignore=[{"where": "email to", "why": "noisy"}])["broken"]
+
+
+def test_an_ignored_change_and_the_expectations():
+    def run(what, where):
+        a, n = rec(resp("/x", {"lucky": 1})), rec(resp("/x", {"lucky": 2}))
+        a["t"]["expect"] = n["t"]["expect"] = {"what": what, "where": where}
+        return compare(a, a, n, ignore=IGNORE)["expectations"][0]["ok"]
+    assert run("same", None) and run("change", "GET /x")

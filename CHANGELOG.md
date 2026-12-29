@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0 (December 29, 2026)
+
+### Added
+
+- `[tool.pentimenti]` in `pyproject.toml`: the test command, the base and the other options a project always needs, for everyone, the GitHub Action and coding agents.
+- `ignore` rules there, for changes a project does not want counted. Each needs a reason, and the report always says what it set aside. The rules used are those of the old version, so a change cannot hide itself; none hides a failure or a risk.
+- `--watch module:function` records the calls to a function of yours, with its arguments by name: a client pentimenti does not know, or a calculation with no outside effect.
+- `pentimenti --demo` shows what it does in a few seconds, with nothing else to install.
+- The JSON result has a version (`schema`) and is documented, with the rest of the options, in `docs/REFERENCE.md`.
+
+### Fixed
+
+- An email, a call or a mock added before others of the same kind was reported as a change to each of them, and the last one as new. The effects paired are now those most alike.
+
+### Changed
+
+- The README is shorter: options, measures and limits have pages of their own in `docs/`.
+
 ## 0.2.1 (December 24, 2026)
 
 **Upgrade if your code gives the query by name: with 0.2.0 `execute(query=...)` failed under pentimenti.**
