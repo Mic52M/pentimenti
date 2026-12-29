@@ -51,3 +51,24 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  # The README tells people to use the Action as `@v0`: that tag follows the newest release of its major version.
+  major-tag:
+    needs: publish
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Move the major tag to this release
+        run: |
+          major="${GITHUB_REF_NAME%%.*}"
+          newest=$(git tag --list "$major.*" --sort=-version:refname | head -n 1)
+          if [ "$newest" != "$GITHUB_REF_NAME" ]; then
+            echo "$newest is newer than $GITHUB_REF_NAME: $major stays where it is."
+            exit 0
+          fi
+          git push --force origin "$GITHUB_REF_NAME^{commit}:refs/tags/$major"
