@@ -86,6 +86,16 @@ CASES = {
         'V', '10', '20', 'POST 127.0.0.1/pay: total'),
     'logging': ("import logging\nlog = logging.getLogger('app')\ndef go():\n    log.warning('charged %s in 0.%s s', V, id(log) % 1000)",
         'V', '10', '20', 'warning app: message'),
+    'loguru': ("from loguru import logger\nlog = logger.bind(shop=1)\ndef go():\n    log.debug('nothing {}', id(log))\n    log.warning('charged {} in 0.{} s', V, id(log) % 1000)",
+        'V', '10', '20', 'warning app: message'),
+    'loguru_from_logging': ("import inspect, logging, sys\nfrom loguru import logger\nclass Hand(logging.Handler):\n    def emit(self, r):\n        logger.opt(depth=6, exception=r.exc_info).log(r.levelname, r.getMessage())\nlog = logging.getLogger('app')\nlog.handlers = [Hand()]\ndef go():\n    log.warning('charged V')",
+        'V', '10', '20', 'warning app: message'),
+    'structlog': ("import structlog\nlog = structlog.get_logger().bind(shop='a')\ndef go():\n    log.debug('start')\n    log.info('charged', total=V)",
+        'V', '10', '20', 'info: fields.total'),
+    'structlog_stdlib': ("import logging, structlog\nlogging.basicConfig(level='INFO')\nstructlog.configure(processors=[structlog.stdlib.filter_by_level, structlog.processors.JSONRenderer()], logger_factory=structlog.stdlib.LoggerFactory(), wrapper_class=structlog.stdlib.BoundLogger)\nlog = structlog.get_logger('shop')\ndef go():\n    log.debug('off V')\n    log.warning('charged V')",
+        'V', '10', '20', 'warning shop: message'),
+    'structlog_async': ("import asyncio, structlog\nlog = structlog.get_logger()\ndef go():\n    asyncio.run(log.ainfo('charged', total=V))",
+        'V', '10', '20', 'info: fields.total'),
     "file": ("def go():\n    open('V.txt', 'w').write('x')", "V", "one", "two", "write two.txt now also happens"),
     "process": ("import subprocess, sys\ndef go():\n    subprocess.run(['echo', 'V'], capture_output=True)", "V", "one", "two", "echo: argv[]"),
     "smtplib": ("import smtplib\nfrom unittest import mock\ndef go():\n    s = smtplib.SMTP()\n    with mock.patch.object(s, 'ehlo_or_helo_if_needed'), mock.patch.object(s, 'mail', return_value=(250, b'')), mock.patch.object(s, 'rcpt', return_value=(250, b'')), mock.patch.object(s, 'data', return_value=(250, b'')):\n        s.sendmail('a@x.y', ['V@x.y'], 'hi')",
@@ -121,7 +131,7 @@ CASES = {
     "flask_server_error": ("from flask import Flask\napp = Flask(__name__)\napp.testing = True\n@app.get('/x')\ndef x():\n    assert V\n    return {}\ndef go():\n    try:\n        app.test_client().get('/x')\n    except AssertionError:\n        pass",
                            "V", "False", "True", "GET /x: status"),
 }
-NEEDS = {"typer": "typer", "typer_by_name": "typer", "click": "click", "redis": "fakeredis", "redis_pipeline": "fakeredis", "redis_async": "fakeredis", "celery": "celery", "celery_countdown": "celery", "botocore": "botocore", "urllib3": "urllib3",
+NEEDS = {"loguru": "loguru", "loguru_from_logging": "loguru", "structlog": "structlog", "structlog_stdlib": "structlog", "structlog_async": "structlog", "typer": "typer", "typer_by_name": "typer", "click": "click", "redis": "fakeredis", "redis_pipeline": "fakeredis", "redis_async": "fakeredis", "celery": "celery", "celery_countdown": "celery", "botocore": "botocore", "urllib3": "urllib3",
          "flask_session": "itsdangerous", "binary_response": "flask", "response_header": "flask", "django_session": "django", "starlette_session": "itsdangerous", "aiohttp": "aiohttp", "pycurl": "pycurl", "pycurl_header": "pycurl", "django_server_error": "django", "fastapi_server_error": "fastapi", "flask_server_error": "flask", "fastapi_websocket": "fastapi", "fastapi_websocket_refused": "fastapi", "django_cookie": "django", "fastapi_cookie": "fastapi", "fastapi_header": "fastapi", "flask_redirect": "flask", "requests": "requests", "httpx": "httpx", "httpx_async": "httpx", "flask": "flask", "fastapi": "fastapi"}
 
 
@@ -141,6 +151,8 @@ def test_probe(name, tmp_path):
     data = json.load(open(tmp_path / "o.json"))
     assert not data["broken"], r.stdout
     assert expected in [e["title"] for e in data["edits"]], r.stdout
+    if "log" in name:
+        assert len(data["edits"]) == 1, r.stdout         # once, and nothing from the levels that are off
 
 
 def test_a_call_made_through_a_library_is_recorded_once(tmp_path):

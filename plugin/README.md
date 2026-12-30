@@ -4,10 +4,10 @@ A coding agent says what its change does. This plugin lets the agent check it: [
 
 ## Install
 
-The plugin needs the `pentimenti` command in the project's Python environment:
+The plugin needs the `pentimenti` command, outside the project's environment (it finds the one the tests run in) or inside it:
 
 ```bash
-pip install pentimenti
+pipx install pentimenti        # or: uv tool install pentimenti, or pip install pentimenti in the project's environment
 ```
 
 Then, in Claude Code:

@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.0 (December 30, 2026)
+
+### Added
+
+- It works from outside the project: `uvx pentimenti`, pipx or a global install find the environment the tests run in (`.venv`, `venv`, `env`, Poetry's, Pipenv's or the active one), say which one they use, and pin the clock there without installing anything.
+- `pentimenti --init` lists the project's tests to see that they can run, and writes the GitHub workflow with the steps that install the project. For a Django project that needs it, also the settings module in `pyproject.toml`.
+- Logs written with `loguru` and `structlog` are recorded.
+- `env` in `[tool.pentimenti]`: the variables the tests need.
+- Python 3.15.
+
+### Changed
+
+- A note says when a test that fails on both versions had just asked the database for the time, whose clock is not pinned.
+- The GitHub Action does not touch the project's environment when there is one in the checkout (uv, Poetry, Pipenv): pentimenti goes in another, made with the same Python.
+- When what changed is something that the old version already does more or fewer times by itself, such as a write left to a queue, or a size that moves by a byte or two, head runs once more without asking, and that change counts only if it shows again. `--confirm` still does it for every change.
+- When no test can start, the message says what is missing: the packages, the Django settings and which ones the project's files mention, or the folder of the app.
+- With `--cwd`, the options are read from the `pyproject.toml` of that folder, when it has the table.
+
+### Fixed
+
+- Tests that make a folder with a random name directly in `/tmp` failed on head: the names are the same in each run, and the first run had left its own. What a run makes there is now removed when it ends.
+- With two copies of pentimenti on the path, as when the tests of a project run pentimenti themselves, each started the other again and again: every program took seven seconds more to start, and could be recorded wrongly.
+- Reported as changes though nothing had changed:
+  - what a queue or a thread writes a few tests later, several tests in a row;
+  - log lines that a background task writes at moments of its own, and the content of the files a logger writes;
+  - an SQL function or a copied table whose name holds random digits, a random word that holds `0x`;
+  - a few milliseconds in JSON printed on more lines or said in words (`3 rows in 0.01s`), and the order of the keys in a file of JSON;
+  - how many times a mock in place of `time.monotonic` or another clock of `time` is read;
+  - the reads of a test that asks a table again and again until another program is done.
+
 ## 0.3.1 (December 29, 2026)
 
 ### Fixed

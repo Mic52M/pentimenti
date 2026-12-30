@@ -14,7 +14,7 @@ inputs:
     description: "Test files to run on both versions, separated by spaces. Default, the project's tests."
     default: ""
   command:
-    description: "Test command, as after `--` on the command line. Default, the one in `[tool.pentimenti]` of pyproject.toml, or `python -m pytest -q`."
+    description: "Test command, as after `--` on the command line. Default, the one in `[tool.pentimenti]` of pyproject.toml, or `python -m pytest -q` in the project's environment."
     default: ""
   args:
     description: "Other pentimenti options, such as `--cwd backend --copy .env`."
@@ -33,12 +33,16 @@ runs:
   using: composite
   steps:
     - name: Install pentimenti
+      id: install
       shell: bash
-      run: python -m pip install --quiet "$GITHUB_ACTION_PATH"
+      env:
+        PENTIMENTI_ARGS: ${{ inputs.args }}
+      run: bash "$GITHUB_ACTION_PATH/action/install.sh"
     - name: Run pentimenti
       id: run
       shell: bash
       env:
+        PENTIMENTI_PYTHON: ${{ steps.install.outputs.python }}
         PENTIMENTI_BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
         PENTIMENTI_HEAD: ${{ inputs.head || github.event.pull_request.head.sha }}
         PENTIMENTI_SCENARIOS: ${{ inputs.scenarios }}

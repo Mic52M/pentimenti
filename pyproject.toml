@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pentimenti"
-version = "0.3.1"
+version = "0.4.0"
 description = "Check what a code change really does: run the old and the new version and compare responses, database writes, emails, outgoing HTTP and files."
 readme = "README.md"
 license = "Apache-2.0"
@@ -27,6 +27,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Software Development :: Testing",
 ]
@@ -38,7 +39,7 @@ Issues = "https://github.com/Mic52M/pentimenti/issues"
 Changelog = "https://github.com/Mic52M/pentimenti/releases"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "httpx", "sqlalchemy>=2", "requests", "flask", "fastapi", "django", "psycopg[binary]", "psycopg2-binary", "asyncpg", "aiohttp", "pycurl", "pytest-xdist", "pyyaml", "click", "typer", "fakeredis", "celery", "botocore", "itsdangerous", "pymysql", "cryptography", "aiomysql", "mysql-connector-python", "greenlet"]
+dev = ["pytest>=8", "httpx", "sqlalchemy>=2", "requests", "flask", "fastapi", "django", "psycopg[binary]", "psycopg2-binary", "asyncpg", "aiohttp", "pycurl", "pytest-xdist", "pyyaml", "click", "typer", "fakeredis", "celery", "botocore", "itsdangerous", "pymysql", "cryptography", "aiomysql", "mysql-connector-python", "greenlet", "loguru", "structlog"]
 
 [project.scripts]
 pentimenti = "pentimenti.cli:main"

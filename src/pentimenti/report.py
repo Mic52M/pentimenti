@@ -2,6 +2,8 @@
 import re
 import textwrap
 
+from .compare import _QUIET
+
 NAMES = dict(response="Responses", cli="Command line", write="Database writes", email="Email", http="Outgoing HTTP", mock="Mocked calls", call="Watched calls",
              socket="Connections the app opens itself", task="Queued tasks", redis="Redis", aws="AWS calls", session="Sessions",
              file="Files", process="Processes", log="Logs")
@@ -34,7 +36,8 @@ def _prefix(r):
         cut = n.rfind("::") + 1 if "::" in n else n.rfind(".")
         p = n[:cut + 1] if cut > 0 else ""
         return p if len(p) >= 12 else ""
-    p = os.path.commonprefix(sorted(names))
+    first, last = min(names), max(names)    # what these two share, all the others share
+    p = first[:next((i for i, (a, b) in enumerate(zip(first, last)) if a != b), min(len(first), len(last)))]
     cut = max(p.rfind(c) for c in ".:/")
     p = p[:cut + 1] if cut >= 0 else ""
     return p if len(p) >= 12 else ""
@@ -414,7 +417,9 @@ def render(r, markdown=False, limit=12):
     restless = r.get("restless") or {}
     if restless:
         most = sorted(restless, key=lambda k: -restless[k])
-        out.append(f"Note: {_plural(len(most), 'database read')} not counted, because between two runs of the old version "
+        logs = sum(not k.startswith(_QUIET) for k in most)
+        what = " and ".join(_plural(n, x) for n, x in ((len(most) - logs, "database read"), (logs, "kind of log line")) if n).replace("kind of log lines", "kinds of log line")
+        out.append(f"Note: {what} not counted, because between two runs of the old version "
                    f"{'it' if len(most) == 1 else 'they'} already ran more or fewer times, in as many scenarios: "
                    + ", ".join(f"{k} ({restless[k]})" for k in most[:5]) + (f" and {len(most) - 5} more" if len(most) > 5 else "") + ".")
     for w in r.get("warnings", []):

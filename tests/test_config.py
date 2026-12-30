@@ -77,6 +77,7 @@ def table(text):
     ('comand = "x"', "no option 'comand'"), ("confirm = 1", "confirm must be true or false"), ("limit = true", "limit must be a number"),
     ('copy = [1]', "copy must be a list of strings"), ('tests = "new"', "tests must be"), ('fail-on = "all"', "fail-on takes"),
     ('watch = ["app.charge"]', "module:function"), ('ignore = [{where = "POST /x"}]', "and `why`"),
+    ("env = {DEBUG = true}", "DEBUG = true needs quotes"), ('env = {PYTHONPATH = "x"}', "cannot set PYTHONPATH"), ('env = "A=1"', "env must be a table"),
     ('ignore = [{where = "*", why = "noise"}]', "almost anything"), ('ignore = ["POST /x"]', "each ignore rule"),
 ])
 def test_a_mistake_in_the_table_is_named(text, says):
@@ -204,3 +205,13 @@ def test_an_argument_with_a_secret_name_is_a_fingerprint(repo):
     code, out, err = pentimenti("--no-cache", "--watch", "app:login", "--json", "r.json")
     assert "login: password" in out and "was: sha1:" in out, out + err
     assert "hunter" not in out + open(repo.path / "r.json").read()
+
+
+def test_the_variables_the_tests_need(repo, monkeypatch):
+    app = APP.replace('return "same"', "return os.environ['GREETING']").replace("import asyncio", "import os, asyncio")
+    table = '[tool.pentimenti]\nenv = {GREETING = "same"}\n'
+    repo.commit(app__py=app, test_app__py=TEST, pyproject__toml=table)
+    assert "No change observed in 1 scenario" in pentimenti()[1]
+    monkeypatch.setenv("GREETING", "other")             # what is set already wins
+    code, out, err = pentimenti()
+    assert "every scenario fails on base" in out and "reusing" not in err, out + err

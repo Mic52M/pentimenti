@@ -145,6 +145,49 @@ def go():
     except ZeroDivisionError: log.exception("failed")
 go(); show(out.getvalue()); show("asked when off", len(asked))
 """,
+    "loguru": """
+import io, logging, re
+from loguru import logger
+out = io.StringIO(); logger.remove(); logger.add(out, format="{level} {name} {function} {line} {message} {extra} {exception}", level="INFO")
+asked = []
+def wrapped(*a): logger.opt(depth=1).info("from the caller {}", *a)
+@logger.catch(message="caught {record[function]}")
+def breaks(): 1 / 0
+class Hand(logging.Handler):
+    def emit(self, r):
+        import inspect
+        f, n = inspect.currentframe(), 0
+        while f and (n == 0 or f.f_code.co_filename == logging.__file__): f = f.f_back; n += 1
+        logger.opt(depth=n, exception=r.exc_info).log(r.levelname, r.getMessage())
+def go():
+    logger.info("plain"); logger.bind(a=1).warning("{} and {b}", "a", b=3); logger.opt(lazy=True).debug("off {}", lambda: asked.append(1)); wrapped(5)
+    logger.opt(colors=True).info("<red>x</red> {}", 1); logger.patch(lambda r: r["extra"].update(p=1)).info("patched"); logger.log("SUCCESS", "done"); logger.opt(raw=True).info("raw\\n")
+    try: 1 / 0
+    except ZeroDivisionError: logger.exception("failed")
+    breaks(); log = logging.getLogger("std"); log.addHandler(Hand()); log.propagate = False; log.warning("handed %s", 1)
+    logger.disable("__main__"); logger.info("off"); logger.enable("__main__")
+    attempt("level", lambda: logger.log("NOPE", "x")); attempt("format", lambda: logger.info("{x}", 1))
+go(); show(re.sub('0x[0-9a-f]+|"<string>", line .*', "", out.getvalue())); show("asked when off", len(asked))
+""",
+    "structlog": """
+import asyncio, io, logging, structlog
+from structlog.testing import capture_logs
+out = io.StringIO()
+def drop(_, name, e):
+    if e.get("drop"): raise structlog.DropEvent
+    return e
+structlog.configure(processors=[drop, structlog.processors.CallsiteParameterAdder({structlog.processors.CallsiteParameter.FUNC_NAME, structlog.processors.CallsiteParameter.LINENO}),
+    structlog.processors.format_exc_info, structlog.processors.KeyValueRenderer(sort_keys=True)], logger_factory=structlog.PrintLoggerFactory(out), wrapper_class=structlog.make_filtering_bound_logger(20))
+log = structlog.get_logger().bind(shop="a")
+def go():
+    log.info("plain", n=1); log.debug("off"); log.warning("%s and %d", "a", 3); log.info("gone", drop=True)
+    try: 1 / 0
+    except ZeroDivisionError: log.exception("failed")
+    asyncio.run(log.ainfo("later", n=2))
+    with capture_logs() as c: log.info("captured", n=3)
+    show(c)
+go(); show(out.getvalue())
+""",
     "http libraries": """
 import asyncio, http.server, io, threading
 class H(http.server.BaseHTTPRequestHandler):
@@ -246,7 +289,7 @@ r = CliRunner().invoke(cmd, (x for x in ["hey"])); show("click", r.output, r.exi
 """,
 }
 
-NEEDS = {"http libraries": "requests httpx aiohttp urllib3", "web frameworks": "flask starlette django sqlalchemy fakeredis click"}
+NEEDS = {"loguru": "loguru", "structlog": "structlog", "http libraries": "requests httpx aiohttp urllib3", "web frameworks": "flask starlette django sqlalchemy fakeredis click"}
 
 
 @pytest.mark.parametrize("case", CASES)

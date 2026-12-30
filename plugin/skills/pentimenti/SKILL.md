@@ -10,7 +10,7 @@ argument-hint: "[base revision] [claims to check]"
 
 ## Steps
 
-0. **Check that it is installed**, in the project's environment: `pentimenti --version`, or the same command from the project's virtualenv (`.venv/bin/pentimenti`). If it is missing, tell the person how to install it (`pip install pentimenti`, in the environment the tests run in) and stop there: do not install packages without their go-ahead.
+0. **Check that it is installed**: `pentimenti --version`, or the same command from the project's virtualenv (`.venv/bin/pentimenti`). It can be in the project's environment or outside it: from outside it finds the environment the tests run in and says which one. If it is missing, tell the person how to install it (`pipx install pentimenti` or `uv tool install pentimenti`, which leave the project's environment alone) and stop there: do not install packages without their go-ahead.
 1. **Read the change and its claims.** `git diff` for uncommitted work, `git diff BASE HEAD` for a pull request. List the paths a user can take through the changed lines, including the refusals (wrong user, missing field, empty list). Then list every claim made about the change: in the commit message, the pull request description, or your own summary ("unauthenticated requests are refused", "the total now includes tax", "nothing else changes").
 2. **Write one scenario file** in the project's tests folder, for example `tests/scenario_tmp_orders.py`, with one test function per path:
    - Reuse the project's fixtures (`client`, logged-in user, factories). Look at a nearby test first.
@@ -53,7 +53,8 @@ argument-hint: "[base revision] [claims to check]"
 ## When it goes wrong
 
 - *no test ran*: run the same command by hand. Usually the interpreter is not the project's one, or an ignored file is missing (`--copy .env`).
-- *times show up as changes*: install `time-machine` in the project's environment.
+- *times show up as changes*: the report says that the clock is not pinned, and what to do: install `time-machine` in the project's environment, or run pentimenti with the project's version of Python.
+- *the tests need a variable*: set it on the command line; `env` in `[tool.pentimenti]` keeps it for everyone, if the person wants that.
 - *the same line changes at every run*: run `pentimenti HEAD HEAD`. What appears there is noise. Say so and ignore it.
 - *the tests use one PostgreSQL database that is not recreated for each run* (not Django's test runner): add `--fresh-db postgresql://user:password@host/app_pentimenti`, with the name of a database that does not exist yet, and point the app at it.
 - *rows in another order on PostgreSQL*, or the report warns about autovacuum: the server rearranges rows on its own. Run it with `-c autovacuum=off` while comparing, and treat order changes as noise until then.

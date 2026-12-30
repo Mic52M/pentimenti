@@ -10,7 +10,7 @@ Read `docs/CONTEXT.md` before proposing new directions or features: it says what
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # on macOS inside iCloud: venv in ~/.venvs/pentimenti, .venv is a link
-.venv/bin/python -m pytest -q          # 463 tests; add -n 4 to run them in parallel (PostgreSQL and MySQL tests run with PENTIMENTI_TEST_PG and PENTIMENTI_TEST_MYSQL)
+.venv/bin/python -m pytest -q          # 522 tests; add -n 4 to run them in parallel (PostgreSQL and MySQL tests run with PENTIMENTI_TEST_PG and PENTIMENTI_TEST_MYSQL)
 .venv/bin/pentimenti HEAD HEAD            # noise check: must say "No change observed"
 .venv/bin/python tools/small_changes.py   # 43 small changes, one app each: exits with 1 if one outside the known limits goes unreported
 .venv/bin/python tools/missed_changes.py CLONE OUT.jsonl --path PACKAGE -- TEST COMMAND   # random edits in a real app, in a clone made for it
@@ -19,7 +19,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # on macOS inside i
 
 ## How it works
 
-1. `cli.py` prepares one version at a time in a temporary git worktree, always at the same path, and runs the tests three times: base, base again with another seed, head.
+1. `cli.py` prepares one version at a time in a temporary git worktree, always at the same path, and runs the tests three times: base, base again with another seed, head. Head runs once more with `--confirm`, or when what changed can vary by itself. `init.py` is `--init`.
 2. `_inject/` goes on the observed project's PYTHONPATH. `sitecustomize.py` starts `pentimenti_recorder.py`, which hooks libraries as they are imported and writes one JSONL file per process. `pentimenti_pytest.py` marks where scenarios start and end under pytest; under unittest the recorder does it.
 3. `normalize.py` masks values that are random by construction (uuids, tokens, dates).
 4. `compare.py` learns what varies by itself by comparing the two base runs, then compares the first with head and groups equal changes.

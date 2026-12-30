@@ -1281,7 +1281,7 @@ def test_counts_that_follow_the_seed_are_compared():
 def test_counts_that_vary_by_chance_are_not():
     """Neither run of the old version says how many there will be in the next, though it has the seed of the first."""
     one = lambda *more: _counted([1] * 40, [1 + (i in more) for i in range(40)])
-    r = compare(one(1, 5, 9, 13, 17), one(2, 6, 10, 14, 18), one(3, 7, 11, 15, 19))
+    r = compare(one(1, 9, 17, 25, 33), one(2, 10, 18, 26, 34), one(5, 13, 21, 29, 37))
     assert not r["edits"] and r["restless"] == {"SELECT foods": 10}
 
 
@@ -1515,3 +1515,137 @@ def test_a_tiny_measure_with_an_exponent_is_one_number():
     call = lambda v, name="lock": rec(("mock", "inc_stat", {"args": [f"{name}: {v}"]}))
     assert titles(call("9.1e-06"), call("8.4e-06"), call("1.23e-05")) == []
     assert len(titles(call("9.1e-06"), call("8.4e-06"), call("1.23e-05", "unlock"))) == 1
+
+
+def test_a_name_in_a_statement_that_ends_with_an_address():
+    """sqlite-utils registers `lambda_<hash of the function>` as an SQL function: another one at every run."""
+    run = lambda n, col="x", fn="lambda": rec(sql(f'update "t" set "{col}" = {fn}_{n}("{col}");'))
+    a, b = run(8783768866596), run(8735930746660)
+    assert titles(a, b, run(8790860794360)) == []
+    assert titles(a, b, run(8790860794360, col="y")) != []
+    assert titles(a, b, run(8790860794360, fn="upper")) != []
+    assert titles(a, a, run(8790860794360)) != []                      # both base runs agree: it is the change that moved it
+
+
+def test_a_read_asked_again_until_another_program_is_done():
+    """How many times it runs is a matter of speed. A test of sqlite-utils reads a table every 10 ms."""
+    run = lambda n, *more: rec(sql("INSERT INTO t (a) VALUES (?)", 1), *(sql("SELECT count(*) FROM t WHERE a = ?", 1) for _ in range(n)), *more)
+    assert titles(run(23), run(24), run(32)) == titles(run(23), run(24), run(11)) == []
+    assert titles(run(23), run(24), run(0)) == ["SELECT t no longer runs"]
+    assert titles(run(23), run(23), run(32)) == titles(run(3), run(4), run(9)) == ["SELECT t now also runs"]
+    assert titles(run(23), run(24), run(32, sql("SELECT count(*) FROM t WHERE a = ?", 2))) == ["SELECT t now also runs"]
+    seen = lambda n, k: run(n, *[sql("SELECT * FROM t")] * k)      # made in the same loop, once the table is there
+    assert titles(seen(23, 2), seen(24, 2), seen(22, 3)) == []
+    assert titles(seen(23, 2), seen(24, 2), seen(22, 0)) == ["SELECT t no longer runs"]
+    writes = lambda n: rec(*(sql("INSERT INTO t (a) VALUES (?)", 1) for _ in range(n)))
+    assert titles(writes(23), writes(24), writes(32)) == ["INSERT t now also runs"]
+
+
+def test_a_duration_in_milliseconds_printed_as_json():
+    out = lambda ms, n=1, limit=5: rec(("cli", "llm logs", {"output": f'[\n {{"id": {n}, "duration_ms": {ms}, "timeout_ms": {limit}}}\n]'}))
+    assert titles(out(0), out(0), out(1)) == titles(out(1200), out(1200), out(1209)) == []
+    for other in (out(0, n=2), out(0, limit=6), out(300)):
+        assert titles(out(0), out(0), other) == ["llm logs: output"]
+
+
+def test_a_table_copied_under_a_random_name():
+    """sqlite-utils changes a table by making a copy, named with random digits."""
+    run = lambda *names, more=(): rec(*(sql(q) for n in names for q in (f'CREATE TABLE "log_new_{n}" (id INT)', f'ALTER TABLE "log_new_{n}" RENAME TO "log"')), *more)
+    a, b = run("048a907c18b8", "c01b752c5225"), run("be8322add135", "f320b28b5db2")
+    assert titles(a, b, run("906a72e0f432", "da1ad5b9b61f")) == []
+    assert titles(a, b, run("906a72e0f432", "da1ad5b9b61f", more=[sql('DROP TABLE "log"')])) == ["DROP log now also runs"]
+    assert titles(a, a, run("906a72e0f432", "da1ad5b9b61f")) != []
+
+
+def _suite(*scenarios):
+    return {f"t{i}": {"scenario": f"t{i}", "ok": True, "error": "", "effects": list(e)} for i, e in enumerate(scenarios)}
+
+
+def test_a_queue_that_writes_what_the_tests_before_left():
+    """LNbits logs each request from a queue: the row of one test falls in the next ones, several in a row, each with its duration."""
+    def one(*where, seconds="0.1", paths=None):
+        out = [[["response", f"GET /{i}", {"status": 200, "body": "x"}]] for i in range(12)]
+        for i, w in enumerate(where):
+            out[w].append(sql("INSERT INTO audit (path, duration) VALUES (?, ?)", (paths or {}).get(i, f"/{i}"), f"{seconds}{i}"))
+        return _suite(*out)
+    base = one(*range(12))
+    again = one(0, 3, 3, 3, *range(4, 12), seconds="0.2")               # t1's and t2's in t3
+    r = compare(base, again, one(0, 1, 2, 3, 4, 7, 7, 7, *range(8, 12), seconds="0.3"))        # t5's and t6's in t7
+    assert not r["edits"] and sum(r["moved"].values()) == 3 and set(r["moved"]) == {"INSERT audit"}
+    titles = lambda r: {e.title for e in r["edits"]}
+    assert titles(compare(base, again, one(*range(6), 7, 7, *range(8, 12), paths={6: "/other"})))     # another row
+    less = compare(base, again, _suite(*[[e for e in d["effects"] if i != 6 or e[0] != "sql"] for i, d in enumerate(base.values())]))
+    assert titles(less) == {"INSERT audit no longer runs"}
+    assert titles(compare(base, base, one(0, 3, 3, 3, *range(4, 12))))      # nothing moved by itself in the old version
+    assert titles(compare(base, one(0, 2, *range(2, 12)), one(*range(5), 7, 7, *range(7, 12))))     # further than it did there
+
+
+def test_what_a_task_logs_at_moments_of_its_own():
+    """LNbits says that a task is done a while after the test that started it."""
+    line = lambda n, text="task `offer_{}` is done", level="debug": ["log", f"{level} tasks", {"message": text.format(f"{n:08x}a1")}]
+    one = lambda *where, more=(): _suite(*[[line(i)] * (i in where) + [e for k, e in more if k == i] for i in range(40)])
+    a, b = one(1, 11, 21, 31), one(5, 16, 27, 36)
+    r = compare(a, b, one(8, 19, 25, 38))
+    assert not r["edits"] and r["restless"] == {"debug tasks": 8}
+    from pentimenti.report import render
+    r.update(base="a", head="b")
+    assert "1 kind of log line not counted" in render(r)
+    assert compare(a, b, one(8, 19, 25, 38, more=[(3, line(0, "task `offer_{}` failed"))]))["edits"]       # another line
+    assert compare(a, b, one(*range(40)))["edits"]                          # far more often than by itself
+    assert compare(a, a, one(8, 19, 25, 38))["edits"]
+
+
+def test_an_address_in_the_middle_of_a_random_word():
+    assert norm("lnbc10n1p5x0xqqdeadbeef00qq9w8e7r6t5y4u3") == "<token>" and norm("<Shop object at 0x7f00deadbeef>") == "<Shop object at <addr>>"
+
+
+def test_the_order_of_the_keys_in_a_file_of_json():
+    """changedetection.io fills its settings from two threads."""
+    one = lambda text: rec(("file", "write ./settings.json", {"content": text}))
+    a, b = '{\n  "title": "x",\n  "url": null\n}', '{\n  "url": null,\n  "title": "x"\n}'
+    assert titles(one(a), one(a), one(b)) == []
+    for other in (a.replace('"x"', '"y"'), a.replace("  ", "    "), a.replace("null", "[2, 1]"), a.replace(": ", ":")):
+        assert titles(one(a), one(a), one(other)) == ["write ./settings.json: content"]
+    assert titles(one("{not json}"), one("{not json}"), one("{not  json}"))
+    a, b = '[{"b":1.50,"a":2}]', '[{"a":2,"b":1.50}]'
+    assert titles(one(a.replace("0", "")), one(a.replace("0", "")), one(b.replace("0", ""))) == []
+    assert titles(one(a), one(a), one(a.replace("0", "")))
+
+
+def test_a_measure_said_in_words():
+    one = lambda text: rec(("mock", "flash", {"args": [text]}))
+    say = "{} rows in {}".format
+    assert titles(one(say(3, "0.01s")), one(say(3, "0.01s")), one(say(3, "0.04s"))) == []
+    assert titles(one(say(3, "12.4 ms")), one(say(3, "12.4 ms")), one(say(3, "31.0 ms"))) == []
+    assert titles(one(say(3, "4ms")), one(say(3, "4ms")), one(say(3, "9ms"))) == []
+    for other in (say(4, "0.01s"), say(3, "0.31s"), say(3, "0.01ms"), say(3, "1s"), "3 rows"):
+        assert titles(one(say(3, "0.01s")), one(say(3, "0.01s")), one(other)), other
+    assert titles(one(say(3, "5 ms")), one(say(3, "5 ms")), one(say(3, "50 ms")))       # it can be a setting
+
+
+def test_a_write_lost_by_chance_is_worth_a_second_run_of_head():
+    """LNbits writes its audit from a queue, which some of its tests stop before it is empty: a row more or less, now and then."""
+    row = sql("INSERT INTO audit (path) VALUES (?)", "/x")
+    one = lambda *lost, more=(): _suite(*[[row] * (i % 9 == 0 and i not in lost) + [e for k, e in more if k == i] for i in range(90)])
+    a, b, n = one(9), one(27, 45), one(63)
+    r = compare(a, b, n)
+    assert [(e.title, e.scenarios) for e in r["edits"]] == [("INSERT audit no longer runs", {"t63"})] and r["doubtful"] == ["INSERT audit"]
+    r = compare(a, b, n, one(72), about=r["doubtful"])
+    assert not r["edits"] and r["once"] == {"INSERT audit no longer runs": 1}
+    # what head does every time stays, and what is about something else is not asked to repeat
+    order = sql("INSERT INTO orders (id) VALUES (?)", 1)
+    n = one(63, more=[(3, row), (4, order)])
+    r = compare(a, b, n, one(72, more=[(3, row)]), about=compare(a, b, n)["doubtful"])
+    assert {"t3", "t4"} <= {s for e in r["edits"] for s in e.scenarios} and "t63" not in {s for e in r["edits"] for s in e.scenarios}
+    assert compare(a, a, n)["doubtful"] == []           # nothing happens by itself
+
+
+def test_a_size_that_moves_by_a_byte_is_worth_a_second_run_of_head():
+    """Bugsink logs the size of an event that holds the time, whose fraction is now and then a digit shorter."""
+    one = lambda n: rec(("log", "info ingest", {"message": f"ingested event with {n} bytes"}))
+    r = compare(one(199), one(199), one(198))
+    assert [e.title for e in r["edits"]] == ["info ingest: message"] and r["doubtful"] == ["info ingest"]
+    assert not compare(one(199), one(199), one(198), one(199), about=["info ingest"])["edits"]
+    assert compare(one(199), one(199), one(198), one(198), about=["info ingest"])["edits"]          # head does it every time
+    for n in (190, "199 of 200"):
+        assert not compare(one(199), one(199), one(n))["doubtful"] and titles(one(199), one(199), one(n))

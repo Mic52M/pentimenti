@@ -42,8 +42,7 @@ That is real output, shortened, from [a commit of Mealie](https://github.com/mea
 ## Try it
 
 ```bash
-pip install pentimenti
-pentimenti --demo
+uvx pentimenti --demo        # or: pip install pentimenti && pentimenti --demo
 ```
 
 In a few seconds, on a small shop made for it, with nothing else to install: a commit says it only rounds the totals, its tests pass, and the report shows what else it does.
@@ -58,7 +57,7 @@ DATABASE WRITES
      now: left_ - 1
 ```
 
-Then on your project, in the environment its tests run in: edit something and run `pentimenti`.
+Then on your project: edit something and run `uvx pentimenti` in its folder. It finds the environment the tests run in, and says which one it uses.
 
 ## Why
 
@@ -138,7 +137,12 @@ Everything runs on your machine, in a temporary copy of the project, and pentime
 
 ## Install
 
-Python 3.10 or newer, on macOS or Linux (Windows is not tested), in the same environment as your project: `pip install pentimenti`. It runs your pytest or Django tests; most projects need no configuration.
+Python 3.10 or newer, on macOS or Linux (Windows is not tested), with pytest or Django tests. Either:
+
+- **outside the project**, with `uvx pentimenti` or `pipx install pentimenti`. It runs the tests with the project's own environment: `.venv`, `venv` or `env` in its folder, the one of Poetry or Pipenv, or the active one;
+- **inside it**, with `pip install pentimenti` where the tests run.
+
+Most projects need no configuration. `pentimenti --init` checks that the tests can be listed, and writes the [GitHub workflow](#on-pull-requests).
 
 ## Use
 
@@ -171,6 +175,8 @@ fail-on = "risk"
 Your checkout is never touched: both versions run in a temporary git worktree. The tests themselves run with your permissions, so use it on code you would run anyway. Tests that write to a shared external database will write to it three times.
 
 ### On pull requests
+
+`pentimenti --init` writes this for your project, with the steps that install it as its own files say (uv, Poetry, Pipenv, requirements files or `pyproject.toml`), and replaces no file:
 
 ```yaml
 # .github/workflows/pentimenti.yml
@@ -227,7 +233,7 @@ The same method, tried on five commits of a real project, is in [`examples/meali
 | Queues, stores, cloud | Celery tasks sent, Redis commands that write (redis-py, sync and async, pipelines), AWS calls (boto3, botocore) |
 | Sockets | Connections the app's own code opens with `socket` or `asyncio.open_connection`: address and what it sends |
 | Files and processes | Python audit events: files written (with their content), moved, deleted, and their permissions; programs run by `subprocess` or `os.system`, with their arguments and the environment variables the code sets (values of names with `token`, `secret`, `key`, `password` and the like as fingerprints) |
-| Logs | What the app's own code logs with `logging`, at the levels that are on; not what libraries log |
+| Logs | What the app's own code logs with `logging`, `loguru` or `structlog`, at the levels that are on; not what libraries log |
 
 ### Risks
 
@@ -246,8 +252,8 @@ Hosts, recipients and programs that already differ between two runs of the old v
 
 A naive comparison is useless: on Healthchecks, 95% of tests "differ" between two runs of *the same* code, because of ids, tokens and times. pentimenti is measured on both ways of being wrong, on whole test suites of real projects:
 
-- **False changes.** 13 suites compared with themselves, 24,515 scenarios and 2.4 million effects: ten show nothing at all. The exceptions: one time in milliseconds on Kinto, two reads by a thread on beets, and on datasette a scenario or two of 5,576 that chance decides.
-- **Missed changes.** 32,209 effects altered one at a time in what those suites recorded: 32,023 reported, 107 that already vary by themselves, 79 silent, nearly all database reads that run by chance.
+- **False changes.** 21 suites compared with themselves, 35,881 scenarios and 3.9 million effects: 18 show nothing at all. The exceptions: one time in milliseconds on Kinto, two reads by a thread on beets, and on datasette a scenario or two of 5,576 that chance decides.
+- **Missed changes.** 33,166 effects altered one at a time in what those suites recorded: 32,969 reported, 107 that already vary by themselves, 90 silent, most of them database reads that run by chance.
 
 The tables, the second measure and how each was made are in [ACCURACY.md](https://github.com/Mic52M/pentimenti/blob/main/docs/ACCURACY.md); every defect found so far, with its cause, in [ITERATIONS.md](https://github.com/Mic52M/pentimenti/blob/main/docs/ITERATIONS.md). One machine, December 2026: an app unlike these can still surprise it.
 

@@ -5,6 +5,9 @@ import subprocess
 import sys
 import tempfile
 
+# uvx runs it from its cache, and leaves no command behind
+COMMAND = "uvx pentimenti" if f"{os.sep}archive-v" in sys.prefix else "pentimenti"
+
 BASE = '''import smtplib
 import sqlite3
 from email.message import EmailMessage
@@ -112,5 +115,5 @@ def run(main):
             os.chdir(was)
     if code == 0:
         print("\nThe rounding is there. So are a warehouse that counts one lamp sold however many were, and an email with every order "
-              "to an address nobody mentioned.\nNow in your own project, with uncommitted changes: pentimenti")
+              "to an address nobody mentioned.\nNow in your own project, with uncommitted changes: " + COMMAND)
     return code

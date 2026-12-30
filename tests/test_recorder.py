@@ -495,3 +495,37 @@ def test_an_elapsed_time_padded_to_a_width():
     assert rec._untimed("  5.21ms / 12 queries") == rec._untimed(" 10.21ms / 12 queries") == "<n>ms / 12 queries"
     assert rec._untimed("took   5 ms") == rec._untimed("took 100 ms") == "took <n> ms"
     assert rec._untimed("a  3 b") == "a  3 b"
+
+
+def test_a_mocked_clock_is_not_an_effect(tmp_path):
+    """changedetection.io puts a mock in place of time.monotonic, and its threads read it too, now and then."""
+    (tmp_path / "test_it.py").write_text(
+        "import time\nfrom unittest import mock\n"
+        "@mock.patch('time.perf_counter', return_value=5)\n"
+        "def test_it(clock):\n"
+        "    with mock.patch('time.monotonic', return_value=7), mock.patch('time.time', mock.Mock(return_value=8)), mock.patch('time.sleep') as wait:\n"
+        "        assert (time.monotonic(), time.time(), time.perf_counter()) == (7, 8, 5)\n"
+        "        time.sleep(3)\n"
+        "    assert clock.call_count == 1 and wait.call_count == 1\n"
+        "    class shop: time = None\n"
+        "    with mock.patch.object(shop, 'time') as own:\n        shop.time(4)\n")
+    env = dict(os.environ, PENTIMENTI_OUT=str(tmp_path / "out"), PYTHONPATH=os.path.dirname(rec.__file__), PYTEST_PLUGINS="pentimenti_pytest")
+    (tmp_path / "out").mkdir()
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_it.py"], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    said = [json.loads(l) for p in (tmp_path / "out").glob("*.jsonl") for l in open(p)]
+    assert [(name, f["args"]) for s in said for kind, name, f, *_ in s.get("effects", []) if kind == "mock"] == [("sleep", ["3"]), ("time", ["4"])]
+
+
+def test_two_copies_on_the_path_start_once(tmp_path):
+    """The tests of a project that run pentimenti themselves: each copy ran the other's start-up file, a thousand times over."""
+    import shutil
+    one, two, own = os.path.dirname(os.path.abspath(rec.__file__)), tmp_path / "two", tmp_path / "own"
+    shutil.copytree(one, two)
+    own.mkdir()
+    (own / "sitecustomize.py").write_text("import sys\nsys.own = getattr(sys, 'own', 0) + 1\n")
+    (tmp_path / "out").mkdir()
+    env = dict(os.environ, PENTIMENTI_OUT=str(tmp_path / "out"), PYTHONPATH=os.pathsep.join([one, str(two), str(own)]))
+    code = "import sys, pentimenti_recorder as r; print(r.__file__, sum(type(f).__name__ == '_Hook' for f in sys.meta_path), sys.own)"
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert r.stdout.split() == [os.path.join(one, "pentimenti_recorder.py"), "1", "1"] and not r.stderr, (r.stdout, r.stderr)

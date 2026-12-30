@@ -273,6 +273,8 @@ def _asked(text, i, names):
 ELAPSED = re.compile(r"duration|elapsed|latency|took|_ms$|millis|time", re.I)
 MEASURED = re.compile(r"duration|elapsed|latency|took|_ms$|millis", re.I)
 TIMER = re.compile(r"(^|[._])(timer|timing|observe)$")         # what a client of StatsD or Prometheus is told
+_MILLIS = re.compile(r"_ms$|millis", re.I)
+_NAMED = re.compile(r"\"(\w+)\": ?(-?\d+(?:\.\d+)?)\b")
 SETTING = re.compile(r"(^|_)(timeout|max|min|limit|ttl|interval|delay|threshold|expir\w*|retry|budget)(_|$)", re.I)
 
 
@@ -280,6 +282,8 @@ _TD = re.compile(r"^datetime\.timedelta\(((?:\w+=-?\d+(?:, )?)*|0)\)$")
 _HMS = re.compile(r"^(?:(-?\d+) (?:days?, )?)?(\d+):(\d\d):(\d\d(?:\.\d{1,6})?)$")     # str() of a timedelta, or Django's
 
 
+# A measure said in words: "3 rows in 0.01s". With whole milliseconds it can be a setting as well, so less is allowed there
+_TOOK = re.compile(r"(?<![\w.])(?:(\d+\.\d+) ?(s|secs?|seconds|ms|us|µs)|(\d+) ?(ms|us|µs))\b")
 _SPAN = re.compile(r"(?<![\d:.])(?:\d+ days?, )?\d+:\d\d:\d\d\.\d{6}\b")
 
 
@@ -304,10 +308,21 @@ def _jitter(name, p, q):
     except ValueError:                          # a text with durations in it, such as a line of a log
         if p[:2] in _JSON and q[:2] in _JSON:
             return _json_jitter(p, q)
+        a, b = _NAMED.findall(p), _NAMED.findall(q)     # and one printed as JSON: "duration_ms": 12
+        if a != b and len(a) == len(b) and all(x == y or x[0] == y[0] and _jitter(x[0], x[1], y[1]) for x, y in zip(a, b)):
+            p, q = _NAMED.sub("", p), _NAMED.sub("", q)
+            if p == q:
+                return True
+        a, b = _TOOK.findall(p), _TOOK.findall(q)
+        if a != b and len(a) == len(b) and _TOOK.sub("", p) == _TOOK.sub("", q):
+            size = {"ms": 1e-3, "us": 1e-6, "µs": 1e-6}
+            return all(x == y or x[1::2] == y[1::2] and abs(float(x[0] or x[2]) - float(y[0] or y[2])) * size.get(x[1] or x[3], 1)
+                       <= max(.05 if x[0] else .01, .01 * float(x[0] or x[2]) * size.get(x[1] or x[3], 1)) + 1e-9 for x, y in zip(a, b))
         a, b = _SPAN.findall(p), _SPAN.findall(q)
         return bool(a) and len(a) == len(b) and _SPAN.sub("", p) == _SPAN.sub("", q) and all(
             x == y or _jitter(name, x, y) for x, y in zip(a, b))
-    near = max(0.01 * max(abs(a), abs(b)), 0.01 if "." in p and "." in q else 0)        # as for a timedelta
+    # as for a timedelta: 1%, or 10 ms where the unit is known
+    near = max(0.01 * max(abs(a), abs(b)), 10 if _MILLIS.search(name) else 0.01 if "." in p and "." in q else 0)
     return bool(MEASURED.search(name)) and not SETTING.search(name) and abs(a - b) <= near
 
 
@@ -396,6 +411,25 @@ def align(a, b, key):
     return pairs, left, [y for j, y in enumerate(b) if j not in used]
 
 
+_SERIAL = re.compile(r"\b([A-Za-z_]\w*?)(?:\d{5,}|(?<=_)[0-9a-f]{8,32})\b")
+
+
+def _mask_serials(A, B, N):
+    """A name in the text of a statement that ends with a number of its own at every run, such as an SQL function
+    registered as `lambda_<address>`, or with random digits, such as a copy of a table made to change it: with those left
+    out, the statements of the runs are the same."""
+    moving = set()
+    for k in A.keys() & B.keys():
+        a, b = ({s.text for s in R[k].sql} for R in (A, B))
+        if a != b:
+            a, b = ({m[0] for t in x for m in _SERIAL.finditer(t)} for x in (a - b, b - a))
+            moving |= {_SERIAL.sub(r"\1", x) for x in a - b} & {_SERIAL.sub(r"\1", x) for x in b - a}
+    if moving:
+        plain = lambda m: m[1] + VARIES if m[1] in moving else m[0]
+        for s in (s for R in (A, B, N) for x in R.values() for s in x.sql):
+            s.text = _SERIAL.sub(plain, s.text)
+
+
 def pair_runs(a, b):
     """Pair the statements of the two base runs: first those that are the same, values included, then the others in
     order. Paired in order alone, the same two rows written the other way round look like values that vary."""
@@ -471,6 +505,26 @@ def _asked_until_ready(base, again):
     return out
 
 
+def _in_order(f):
+    """A file of JSON with its keys in alphabetical order: that of a dict filled by two threads is a matter of time.
+    Only when nothing else about how it is written is lost."""
+    text = f.get("content")
+    if not isinstance(text, str) or text[:1] not in ("{", "["):
+        return f
+    body = text.rstrip("\r\n")
+    try:
+        got = json.loads(body)
+        indent = re.match(r"[{\[]\n([ \t]+)", body)
+        for comma in ((None,) if indent else (None, (",", ":"))):
+            for plain in (False, True):
+                style = dict(indent=indent and indent[1], separators=comma, ensure_ascii=plain)
+                if json.dumps(got, **style) == body:
+                    return {**f, "content": json.dumps(got, sort_keys=True, **style) + text[len(body):]}
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return f
+
+
 class Scenario:
     def __init__(self, raw, polled=()):
         self.ok, self.error = raw["ok"], raw.get("error", "")
@@ -481,7 +535,7 @@ class Scenario:
         files = set()
         waits, more = _waits(raw["effects"])
         waits |= {n for n in more if polled and norm(raw["effects"][n][1]) in polled}
-        self.other = [Other(k, i, f, *thread) for n, (k, i, f, *thread) in enumerate(raw["effects"]) if k != "sql" and n not in waits
+        self.other = [Other(k, i, _in_order(f) if k == "file" else f, *thread) for n, (k, i, f, *thread) in enumerate(raw["effects"]) if k != "sql" and n not in waits
                       and not (k == "file" and (i in files or files.add(i)))]
         self.size = len(raw["effects"])
         self.expect = raw.get("expect")
@@ -666,6 +720,13 @@ def compare_sql(name, a, b, n, volatile, edits):
         skipped = {id(s) for s in skipped}
         rest = [s for s in rest if id(s) not in skipped]
         new = _unmatched(extra, new)[1]
+        # A read asked again until another program is done: how many times is a matter of speed, and so it is for the other
+        # reads of the same loop, those made only when the table is there
+        x, y = (Counter(s.text for s in run) for run in (a, b))
+        read = lambda s: sql_label(s.text).startswith(_QUIET)
+        if any(x[s.text] != y[s.text] and min(x[s.text], y[s.text]) >= 10 for s in {s.text: s for s in a if read(s)}.values()):
+            rest = [s for s in rest if not (read(s) and any(s.matches(o) for o in n))]
+            new = [s for s in new if not (read(s) and any(o.matches(s) for o in a))]
     # 2. same statement, different values
     pairs, rest, new = align(rest, new, lambda s: s.text)
     for x, y in pairs:
@@ -1526,40 +1587,106 @@ def _unused_mocks(a, n):
     return sorted(g for g in gone if not any(h != g and h.startswith(g) for h in gone))[:2]
 
 
-def _settle(A, X, known=None):
-    """Work left to a thread that no test waits for ends in the test that started it or in the next one, by chance.
-    An effect missing from a scenario, and found one time more and identical in the one just before or after it, is put
-    back where the first run had it. Returns how many of each, for the report to say so.
+def _rough(A, B):
+    """How to tell the effect of one scenario from that of the next when it carries a time or a random value: a function
+    that gives what an effect says besides the parameters that differ, more often than not, between the two base runs."""
+    pairs, differ = Counter(), Counter()
+    for k in A.keys() & B.keys():
+        x, y = defaultdict(list), defaultdict(list)
+        for d, l in ((x, A[k].sql), (y, B[k].sql)):
+            for e in l:
+                d[e.text].append(e.params)
+        for t in x:
+            if len(x[t]) == len(y[t]):
+                pairs[t] += len(x[t])
+                differ.update((t, i) for p, q in zip(x[t], y[t]) for i, (u, v) in enumerate(zip(p, q)) if u != v)
+    return lambda e: (e.text, tuple(p for i, p in enumerate(e.params) if 2 * differ[e.text, i] < max(pairs[e.text], 1))) \
+        if isinstance(e, Sql) else (e.kind, e.name, re.sub(r"(?<![0-9a-z])(?=[a-z]*\d)[0-9a-z]{8,}(?![0-9a-z])|\d+", "#", repr(e.tree)))
+
+
+FAR = 3             # how many scenarios later the work of one may end
+
+
+def _settle(A, X, rough, known=None):
+    """Work left to a thread or to a queue that no test waits for ends in the test that started it or in the next one, by
+    chance. Where a scenario has an effect less and the next one more, or the one before it, the effect is put back where the
+    first run had it; also when each of several in a row has the last effect of the one before. Returns how many of each,
+    for the report to say so, and how far.
 
     A condition turned around does the same: the email of one test is sent in the next. So on head only what is in
-    `known`, seen to move by itself between the two base runs, is put back."""
-    moved, order = Counter(), [k for k in A if k in X]
+    `known`, seen to move by itself between the two base runs, is put back, and only as far as it went there. A read is,
+    as soon as anything moves by itself."""
+    moved, far, order = Counter(), {}, [k for k in A if k in X]
+    limit = lambda e: FAR if known is None else max(known.get(named(e), 0), isinstance(e, Sql) and named(e).startswith(_QUIET))
     kind = lambda e: e.text if isinstance(e, Sql) else (e.kind, e.name)
-    rough = lambda s: Counter(map(kind, s.sql + s.other))
-    exact = lambda e: (e.text, tuple(e.params)) if isinstance(e, Sql) else (e.kind, e.name, repr(e.tree))
     named = lambda e: sql_label(e.text) if isinstance(e, Sql) else _where(e)
     if known is not None and not known:
-        return moved
-    differ = {k for k in order if rough(A[k]) != rough(X[k])}
-    for s, t in zip(order, order[1:]):
-        if s not in differ or t not in differ:
+        return moved, far
+    for part in ("sql", "other"):
+        off = defaultdict(dict)                     # kind -> scenario -> how many more on X
+        for i, k in enumerate(order):
+            a, x = (Counter(map(kind, getattr(R[k], part))) for R in (A, X))
+            if a != x:
+                for t in a.keys() | x.keys():
+                    if a[t] != x[t]:
+                        off[t][i] = x[t] - a[t]
+        off = {t: d for t, d in off.items() if min(d.values()) < 0 < max(d.values())}
+        if not off:
             continue
-        for home, other, at in ((s, t, None), (t, s, 0)):          # late, it goes last; early, first
-            for part in ("sql", "other"):
-                a, x, c, y = (getattr(d[k], part) for k in (home, other) for d in (A, X))
-                back = (Counter(map(exact, a)) - Counter(map(exact, x))) & (Counter(map(exact, y)) - Counter(map(exact, c)))
-                # One is missing here and there is one too many there: with a counter in it, the effect of one
-                # scenario can look the same as that of the next
-                short = Counter(map(kind, a)) - Counter(map(kind, x)) if back else {}
-                spare = Counter(map(kind, y)) - Counter(map(kind, c)) if back else {}
-                for e in list(y) if back else ():
-                    if back[exact(e)] and short[kind(e)] and spare[kind(e)] and (known is None or named(e) in known):
-                        for left, k in ((back, exact(e)), (short, kind(e)), (spare, kind(e))):
-                            left[k] -= 1
-                        del y[next(i for i, z in enumerate(y) if z is e)]
-                        x.insert(len(x) if at is None else at, e)
-                        moved[named(e)] += 1
-    return moved
+        extra, most = defaultdict(lambda: defaultdict(Counter)), {}     # kind -> what it says -> scenario -> how many more on X
+        for i, k in enumerate(order):
+            for R, one in ((A, -1), (X, 1)):
+                for e in getattr(R[k], part):
+                    t = kind(e)
+                    if t in off:
+                        if t not in most:
+                            most[t] = limit(e)
+                        if most[t]:
+                            extra[t][rough(e)][i] += one
+        for t, said in extra.items():
+            steps = []                              # (first scenario, last, what, how many cross each border: > 0 when late)
+            for what, at in said.items():
+                since, total, cross = None, 0, {}
+                for i in sorted(i for i in at if at[i]):
+                    if since is not None and i - since > most[t]:
+                        since, total, cross = None, 0, {}
+                    if total:
+                        cross.update((j, -total) for j in range(last, i))
+                    since, last, total = i if since is None else since, i, total + at[i]
+                    if not total:
+                        steps.append((since, i, what, cross))
+                        since, cross = None, {}
+            steps.sort(key=lambda s: s[:2])
+            groups = []
+            for s in steps:                         # those that touch are judged together
+                if groups and s[0] <= max(x[1] for x in groups[-1]):
+                    groups[-1].append(s)
+                else:
+                    groups.append([s])
+            for g in groups:
+                gain = Counter()
+                for *_, cross in g:
+                    for j, n in cross.items():
+                        gain[j] += n
+                        gain[j + 1] -= n
+                # With a counter in it, the effect of one scenario can look the same as that of the next
+                if sum(abs(off[t].get(i, 0) + n) for i, n in gain.items()) >= sum(abs(off[t].get(i, 0)) for i in gain):
+                    continue
+                for *_, what, cross in g:
+                    for late in (True, False):
+                        for j in sorted((j for j, n in cross.items() if (n > 0) == late), reverse=late):
+                            here, there = getattr(X[order[j]], part), getattr(X[order[j + 1]], part)
+                            take, give = (there, here) if late else (here, there)
+                            found = [i for i, e in enumerate(take) if kind(e) == t and rough(e) == what]
+                            found = found[:cross[j]] if late else found[cross[j]:]
+                            got = [take[i] for i in found]
+                            for i in reversed(found):
+                                del take[i]
+                            give[len(give) if late else 0:0] = got      # late, it goes last; early, first
+                            moved.update(map(named, got))
+                            for e in got:
+                                far[named(e)] = max(far.get(named(e), 0), max(x[1] - x[0] for x in g if x[2] == what))
+    return moved, far
 
 
 def _by_chance(A, B, N):
@@ -1613,11 +1740,70 @@ def _drop_restless(waver, edits, by_chance):
     return out
 
 
-def _keep_repeated(edits, other):
-    """Leave only the changes seen in a second run of head too, scenario by scenario. Returns the titles of the others,
-    with in how many scenarios each was seen once."""
+def _drop_restless_logs(A, B, N, rough, by_chance):
+    """The same for the lines of a log, each told by its text without numbers and random values: what a task writes at
+    moments of its own. They are left out of all the runs, unless head agrees with the first run, whose seed it has, wherever
+    the two old ones differ. Returns by the name of the log in how many scenarios they varied."""
+    lines = lambda s: Counter(rough(e) for e in s.other if e.kind == "log")
+    between, agree, now, label = Counter(), Counter(), Counter(), {}
+    for k, a in A.items():
+        if k in B and k in N and a.other + B[k].other + N[k].other:
+            x, y, z = map(lines, (a, B[k], N[k]))
+            vary = [l for l in x.keys() | y.keys() if x[l] != y[l]]
+            between.update(vary)
+            agree.update(l for l in vary if x[l] == z[l])
+            now.update(l for l in x.keys() | z.keys() if x[l] != z[l])
+    drop = {l for l, n in now.items() if between[l] >= 2 and n <= 2 * between[l] and agree[l] < between[l]}
+    if drop:
+        label = {rough(e): _where(e) for R in (A, B) for s in R.values() for e in s.other if e.kind == "log"}
+        drop = {l for l in drop if by_chance(label[l])}
+    out = Counter()
+    for l in drop:
+        out[label[l]] = max(out[label[l]], between[l])
+    for s in (s for R in (A, B, N) for s in R.values()) if drop else ():
+        s.other = [e for e in s.other if e.kind != "log" or rough(e) not in drop]
+    return dict(out)
+
+
+def _uneven(A, B):
+    """What happens more or fewer times in one base run than in the other, wherever that is."""
+    count = lambda s: Counter([sql_label(q.text) for q in s.sql] + [_where(o) for o in s.other])
+    out = set()
+    for name, a in A.items():
+        if name in B:
+            x, y = count(a), count(B[name])
+            out.update(l for l in x.keys() | y.keys() if x[l] != y[l])
+    return out
+
+
+def _about(title, labels):
+    return title.startswith(tuple(l + end for l in labels for end in (" ", ":")))
+
+
+_BYTES = re.compile(r"\b(\d+)(?= ?bytes\b)")
+
+
+def _a_few_bytes(e):
+    """Whether only a size said in words changed, and by 3 bytes at most: a time inside, such as `1798538425.12`, is now and
+    then written with a digit less."""
+    p, q = str(e.before), str(e.after)
+    a, b = _BYTES.findall(p), _BYTES.findall(q)
+    return p != q and _BYTES.sub("", p) == _BYTES.sub("", q) and all(abs(int(x) - int(y)) <= 3 for x, y in zip(a, b))
+
+
+def _doubtful(edits, uneven):
+    """The labels of what changed, reads aside, though it can vary by itself: a second run of head tells."""
+    edits = [e for e in edits if not e.is_read]
+    return sorted({l for l in uneven if any(_about(e.title, [l]) for e in edits)} | {e.title.rpartition(":")[0] or e.title for e in edits if _a_few_bytes(e)})
+
+
+def _keep_repeated(edits, other, about=None):
+    """Leave only the changes seen in a second run of head too, scenario by scenario, or only those about some labels.
+    Returns the titles of the others, with in how many scenarios each was seen once."""
     seen, once = {(e.title, s) for e in other["edits"] for s in e.scenarios}, Counter()
     for key, e in list(edits.by_key.items()):
+        if about is not None and not _about(e.title, about):
+            continue
         gone = {s for s in e.scenarios if (e.title, s) not in seen}
         if gone:
             once[e.title] += len(gone)
@@ -1666,15 +1852,19 @@ def _set_aside(edits, rules):
     return kept, [dict(x, titles=sorted(set(x["titles"])), scenarios=sorted(x["scenarios"])) for x in out]
 
 
-def compare(base, again, head, repeat=None, ignore=()):
+def compare(base, again, head, repeat=None, ignore=(), about=None):
     """Each argument maps scenario name to its raw record. Returns the report data. `repeat` is a second run of head:
-    a change that it does not show too is set aside. `ignore` holds the project's own rules, each with `where` and `why`."""
+    a change that it does not show too is set aside, or only one about the labels in `about`. `ignore` holds the project's
+    own rules, each with `where` and `why`. `doubtful` in the result says for what a second run of head is worth it."""
     other = compare(base, again, repeat) if repeat else None
     polled = _asked_until_ready(base, again)
     A, B, N = ({k: Scenario(v, polled) for k, v in d.items()} for d in (base, again, head))
+    _mask_serials(A, B, N)
     waver = _wavering(A, B)
     by_chance = _by_chance(A, B, N)
-    moved = _settle(A, N, {l for l in _settle(A, B) if by_chance(l)})
+    rough, uneven = _rough(A, B), _uneven(A, B)
+    moved, _ = _settle(A, N, rough, {l: n for l, n in _settle(A, B, rough)[1].items() if by_chance(l)})
+    quiet = _drop_restless_logs(A, B, N, rough, by_chance)
     volatile, edits = learn_volatile(A, B, N), Edits()
     edits.by_chance, shifts = by_chance, _id_shifts(A, N)
     broken, fixed, missing, fixed_why, mock_gone = [], [], [], {}, {}
@@ -1704,8 +1894,8 @@ def compare(base, again, head, repeat=None, ignore=()):
         compare_writes(name, a.sql, b.sql, n.sql, volatile, edits)
         compare_others(name, a.other, b.other, n.other, edits)
         compare_masked(name, a, b, n, edits)
-    restless = _drop_restless(waver, edits, by_chance)
-    once = _keep_repeated(edits, other) if other else {}
+    restless = {**_drop_restless(waver, edits, by_chance), **quiet}
+    once = _keep_repeated(edits, other, about) if other else {}
     every = edits.list()
     kept, ignored = _set_aside(every, ignore)
     touched = {s for e in kept for s in e.scenarios}
@@ -1721,7 +1911,7 @@ def compare(base, again, head, repeat=None, ignore=()):
         and min(order.get(s, -1) for s in e.scenarios - further) > first))
     risks = find_risks(A, B, N, every, edits.opened)
     return dict(scenarios=len(A) - len(uncollected), effects=sum(a.size for a in A.values()), changed=len(touched),
-                broken=broken, mock_gone=mock_gone, after_further=after, further=len(further), uncollected=uncollected,
+                broken=broken, mock_gone=mock_gone, doubtful=_doubtful(kept, filter(by_chance, uneven)), after_further=after, further=len(further), uncollected=uncollected,
                 head_only=sorted(k for k in N if k not in A), fixed=fixed, fixed_why=fixed_why, missing=missing, edits=kept, ignored=ignored, outside=edits.outside, restless=restless, once=once,
                 moved={k: n for k, n in moved.items() if not (k in waver and k.startswith(_QUIET))},      # those are in restless
                 opened=sorted(edits.opened), opened_how=edits.opened, risks=risks,

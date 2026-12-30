@@ -22,7 +22,7 @@ def run(tmp_path, n, *args):
     clock = int(time.time()) // 86400 * 86400 + 36000
     env = dict(os.environ, PENTIMENTI_OUT=str(out), PENTIMENTI_CLOCK=str(clock), PYTHONPATH=os.path.abspath(INJECT),
                PYTEST_PLUGINS="pentimenti_pytest", NOTES=str(notes))
-    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-W", "error", "-n", "2", *args, "."], cwd=tmp_path,
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:asyncio", "-W", "error", "-n", "2", *args, "."], cwd=tmp_path,
                        env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     return {f: json.load(open(notes / f)) for f in os.listdir(notes)}, clock

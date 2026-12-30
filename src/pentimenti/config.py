@@ -10,7 +10,7 @@ except ImportError:             # Python 3.10
 
 FILE = "pyproject.toml"
 TYPES = {"command": (str, list), "base": str, "tests": str, "cwd": str, "copy": list, "fresh-db": list, "timeout": int, "limit": int,
-         "confirm": bool, "all-tests": bool, "fail-on": (str, list), "watch": list, "ignore": list}
+         "confirm": bool, "all-tests": bool, "fail-on": (str, list), "watch": list, "env": dict, "ignore": list}
 
 
 class Bad(Exception):
@@ -33,7 +33,7 @@ def table(text, where=FILE):
         if k not in TYPES:
             raise Bad(f"{where}: [tool.pentimenti] has no option {k!r}. It takes: {', '.join(TYPES)}")
         if not isinstance(v, TYPES[k]) or isinstance(v, bool) and TYPES[k] is not bool:
-            names = " or ".join({str: "a string", list: "a list", int: "a number", bool: "true or false"}[t]
+            names = " or ".join({str: "a string", list: "a list", int: "a number", bool: "true or false", dict: "a table"}[t]
                                 for t in (TYPES[k] if isinstance(TYPES[k], tuple) else (TYPES[k],)))
             raise Bad(f"{where}: {k} must be {names}")
         if isinstance(v, list) and k != "ignore" and not all(isinstance(x, str) for x in v):
@@ -46,6 +46,11 @@ def table(text, where=FILE):
     for w in got.get("watch", []):
         if not re.fullmatch(r"[\w.]+:[\w.]+", w):
             raise Bad(f"{where}: watch takes module:function or module:Class.method, not {w!r}")
+    for k, v in got.get("env", {}).items():
+        if not isinstance(v, str):
+            raise Bad(f"{where}: env takes names and texts: {k} = {str(v).lower() if isinstance(v, bool) else v!s} needs quotes")
+        if k in ("PYTHONPATH", "PYTHONHASHSEED", "TMPDIR") or k.startswith("PENTIMENTI_"):
+            raise Bad(f"{where}: env cannot set {k}, which pentimenti sets itself")
     for r in got.get("ignore", []):
         if not isinstance(r, dict) or set(r) != {"where", "why"} or not all(isinstance(x, str) and x.strip() for x in r.values()):
             raise Bad(f"{where}: each ignore rule needs `where`, a piece of a title in the report, and `why`")

@@ -3,7 +3,7 @@
 # summary and to a file, and the exit code to the step outputs.
 set -u
 report="${RUNNER_TEMP:-/tmp}/pentimenti-report.md"
-cmd=(python -m pentimenti "${PENTIMENTI_BASE:-HEAD~1}")
+cmd=("${PENTIMENTI_PYTHON:-python}" -m pentimenti "${PENTIMENTI_BASE:-HEAD~1}")
 [ -n "${PENTIMENTI_HEAD:-}" ] && cmd+=("$PENTIMENTI_HEAD")
 for f in ${PENTIMENTI_SCENARIOS:-}; do cmd+=(-s "$f"); done
 # shellcheck disable=SC2206

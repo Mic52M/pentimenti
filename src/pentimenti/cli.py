@@ -3,6 +3,7 @@ import argparse
 import ast
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -11,13 +12,16 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 
-from . import __version__, cache, config, demo, freshdb
+from . import __version__, cache, config, demo, freshdb, init
 from .compare import _reason, compare
 from .select import changed_functions, hunks, pick
 from .report import render
 
 INJECT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_inject")
+# Where this environment keeps time-machine, for a project whose own environment lacks it
+CLOCK_LIB = os.path.dirname(os.path.dirname(getattr(importlib.util.find_spec("time_machine"), "origin", None) or ""))
 TEST = re.compile(r"(^|/)(tests?|testing)/|(^|/)(test_[^/]*|[^/]*_test|tests|conftest)\.py$")
 
 
@@ -353,26 +357,104 @@ def changed_lines(v, base, head):
     return result, unread
 
 
+def has(python, module):
+    """Whether this interpreter can import the module."""
+    code = f"import importlib.util, sys; sys.exit(importlib.util.find_spec({module!r}) is None)"
+    try:
+        return subprocess.run([python, "-c", code], capture_output=True, timeout=60, cwd=os.path.dirname(python) or None).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _projects(where, root):
+    """The interpreters of the project's environments: those kept in it, from this folder up to the top, then those that
+    Poetry and Pipenv keep in a folder of their own, and only they know which."""
+    at, top = os.path.realpath(where), os.path.realpath(root)
+    while True:
+        yield from (os.path.join(at, d, "bin", "python") for d in (".venv", "venv", "env"))
+        if at == top or os.path.dirname(at) == at:
+            break
+        at = os.path.dirname(at)
+    for files, ask in ((("poetry.lock",), ["poetry", "env", "info", "--executable"]), (("Pipfile", "Pipfile.lock"), ["pipenv", "--py"])):
+        for d in dict.fromkeys((where, root)):
+            if any(os.path.isfile(os.path.join(d, f)) for f in files) and shutil.which(ask[0]):
+                try:
+                    got = subprocess.run(ask, cwd=d, capture_output=True, text=True, timeout=60).stdout.strip().splitlines()
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                yield from got[-1:]
+    yield from (os.path.join(p, "bin", "python") for p in map(os.environ.get, ("VIRTUAL_ENV", "CONDA_PREFIX")) if p)
+
+
+def python_for(where, root, module):
+    """The interpreter that has what the tests need. The one that runs pentimenti when its environment is the active one;
+    otherwise (uvx, pipx, a global install) that of the project's own environment, before it. None when there is none."""
+    ours = lambda p: os.path.realpath(p) == os.path.realpath(sys.prefix)
+    own = has(sys.executable, module)
+    if own and any(ours(os.environ[k]) for k in ("VIRTUAL_ENV", "CONDA_PREFIX") if os.environ.get(k)):
+        return sys.executable
+    for p in _projects(where, root):
+        if os.path.isfile(p) and os.access(p, os.X_OK) and has(p, module):
+            return sys.executable if ours(os.path.dirname(os.path.dirname(p))) else p
+    if own:
+        return sys.executable
+    for p in filter(None, map(shutil.which, ("python", "python3"))):
+        if has(p, module):
+            return p
+    return None
+
+
 def detect(root, cwd):
     """The command that runs the tests, when the user gives none."""
     where = os.path.join(root, cwd)
     cfg = "".join(open(os.path.join(where, f), errors="replace").read() for f in
                   ("pyproject.toml", "setup.cfg", "pytest.ini", "tox.ini") if os.path.isfile(os.path.join(where, f)))
-    if os.path.isfile(os.path.join(where, "manage.py")) and "pytest" not in cfg:
-        return [sys.executable, "manage.py", "test", "--noinput"]
-    return [sys.executable, "-m", "pytest", "-q"]
+    django = os.path.isfile(os.path.join(where, "manage.py")) and "pytest" not in cfg
+    python = python_for(where, root, "django" if django else "pytest") or sys.executable
+    return [python, "manage.py", "test", "--noinput"] if django else [python, "-m", "pytest", "-q"]
 
 
 _TOOLS = re.compile(r"(^|/)(\.?venv|env|node_modules|__pycache__|\.tox|\.nox|\.git|\.idea|\.vscode|build|dist|htmlcov|\.coverage[^/]*|"
                     r"\.DS_Store|[^/]*\.egg-info|\.[a-z_]+_cache|[^/]*\.(?:pyc|log))/?$")
 
 
-def _first_steps(v, cmd, code, log):
-    """What to do when no test ran, for the reasons a first run meets most often."""
+def django_settings(root):
+    """The settings module of a Django project that takes it from a variable, as its own files say, or None."""
+    name = "DJANGO_SETTINGS_MODULE"
+    said = git("grep", "-hoE", name + r"[\"']?[ ,:=]+[\"']?[A-Za-z_][A-Za-z0-9_.]+", "--", ":!docs", cwd=root, check=False).decode(errors="replace")
+    found = Counter(l.split(name)[1].strip("\"' ,:=") for l in said.splitlines())
+    return max(found, key=lambda x: ("test" in x, found[x]), default=None)
+
+
+def _which_settings(v):
+    name = "DJANGO_SETTINGS_MODULE"
+    if name in os.environ:
+        return ""
+    found = django_settings(v.root)
+    value = found or "your.settings"
+    return ("\nThe tests need to know the Django settings" + (f", and the project's files mention {value}" if found else "")
+            + f": {name}={value} pentimenti\nTo keep it for everyone, in pyproject.toml:\n[tool.pentimenti]\nenv = {{ {name} = \"{value}\" }}")
+
+
+def _no_tests_here(root, cmd, log):
+    """What to do when the environment has no pytest."""
     m = re.search(r"No module named '?(pytest|django)\b", log)
     if m:
-        return (f"\n{m[1]} is not installed for {cmd[0]}, the Python that runs pentimenti. Install pentimenti in the project's own "
-                "environment, or give the command that runs your tests: pentimenti -- .venv/bin/python -m pytest")
+        sync = "uv sync" if os.path.isfile(os.path.join(root, "uv.lock")) else ""
+        return (f"\n{m[1]} is not installed for {cmd[0]}, and no environment of this project has it"
+                + (f" (`{sync}` creates one)" if sync else "")
+                + ". Install the project with its test dependencies, or give the command that runs its tests: "
+                "pentimenti -- path/to/python -m pytest")
+    return ""
+
+
+def _first_steps(v, cmd, code, log):
+    """What to do when no test ran, for the reasons a first run meets most often."""
+    missing = _no_tests_here(v.root, cmd, log)
+    if missing:
+        return missing
+    if "DJANGO_SETTINGS_MODULE" in log:
+        return _which_settings(v)
     if code == 5 and any("pytest" in c for c in cmd):       # pytest found no tests
         new = [f for f in lines(git("ls-files", "-z", "--others", "--exclude-standard", cwd=v.root, check=False))
                if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f)]
@@ -394,9 +476,26 @@ def _left_out(v):
             + ".\nIf the tests need one of them, add for example: --copy " + found[0].rstrip("/"))
 
 
+def _take_away(out, v):
+    """Removes what the run itself made directly in the machine's folder for temporary files, where the next would find it."""
+    for p in glob.glob(os.path.join(glob.escape(out), "*.made")):
+        for l in open(p, encoding="utf8", errors="surrogateescape"):
+            try:
+                path = json.loads(l)
+                owner = os.lstat(path).st_uid
+                if owner != getattr(os, "getuid", lambda: owner)() or os.path.realpath(v.tmp).startswith(os.path.realpath(path)):
+                    continue
+                shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
+            except (OSError, ValueError):
+                pass
+
+
 def run(v, cwd, cmd, out, seed, clock, watch, timeout, verbose, extra=None, allow_empty=False):
     os.makedirs(out)
     where = os.path.join(v.tree, cwd)
+    if not os.path.isdir(where):
+        raise Stop(f"the folder {cwd} is not in this version of the project. Run pentimenti from the folder of the app, "
+                   "or name it with --cwd")
     v.empty_temp()
     path = [INJECT, where] + [p for p in (os.path.join(where, "src"),) if os.path.isdir(p)]
     # Run from inside a test, the tests observed are not themselves in one of its workers
@@ -408,6 +507,8 @@ def run(v, cwd, cmd, out, seed, clock, watch, timeout, verbose, extra=None, allo
     if watch:
         env["PENTIMENTI_WATCH"] = watch
     env["PENTIMENTI_ROOT"] = v.tree
+    if CLOCK_LIB:
+        env["PENTIMENTI_CLOCK_LIB"] = CLOCK_LIB
     env.update(extra or {})
     log = out + ".log"
     with open(log, "wb") as f:
@@ -418,6 +519,8 @@ def run(v, cwd, cmd, out, seed, clock, watch, timeout, verbose, extra=None, allo
             raise Stop(f"the command did not finish within {timeout}s")
         except OSError as e:
             raise Stop(f"cannot run {cmd[0]}: {e}")
+        finally:
+            _take_away(out, v)
     data, clash = {}, 0
     for p in sorted(glob.glob(os.path.join(out, "*.jsonl"))):
         for l in open(p, encoding="utf8"):
@@ -440,6 +543,7 @@ def run(v, cwd, cmd, out, seed, clock, watch, timeout, verbose, extra=None, allo
             calls[name] = why if calls.get(name) != "" else ""      # "" is watched
     meta = {"calls": calls, "env": next((open(p, errors="replace").read() for p in sorted(glob.glob(os.path.join(out, "*.env")))), None),
             "map": merge_maps(glob.glob(os.path.join(out, "*.map"))),
+            "noclock": next((open(p, errors="replace").read() for p in glob.glob(os.path.join(out, "*.noclock"))), None),
             "nomap": next((open(p, errors="replace").read() for p in glob.glob(os.path.join(out, "*.nomap"))), None),
             "autovacuum": any(open(p, errors="replace").read().strip() == "on" for p in glob.glob(os.path.join(out, "*.pg")))}
     if meta["map"] is not None:
@@ -510,6 +614,16 @@ def _unwatched(asked, base, head):
     return out
 
 
+_DB_TIME = re.compile(r"\b(?:now|clock_timestamp|statement_timestamp|sysdate|unix_timestamp|curdate|curtime)\s*\(|\bcurrent_(?:timestamp|date|time)\b|[(,]\s*'now'",
+                      re.I)
+
+
+def _asks_the_time(scenario):
+    """Whether one of the last statements reads the clock of the database."""
+    said = [f.get("text", "") for kind, _, f, *_ in scenario.get("effects", []) if kind == "sql"]
+    return any(_DB_TIME.search(t) for t in said[-5:])
+
+
 def _works(run):
     """False when every test fails: a service that is down, a wrong setting. Such a run is not kept, so the next one,
     with that put right, starts afresh."""
@@ -552,6 +666,8 @@ def main(argv=None):
                    help="also record the calls to this function, such as billing.gateway:Gateway.charge; repeatable")
     p.add_argument("--no-config", action="store_true", help="leave out [tool.pentimenti] of pyproject.toml")
     p.add_argument("--demo", action="store_true", help="show what pentimenti does, on a small app made for it")
+    p.add_argument("--init", action="store_true",
+                   help="set this project up: find how its tests run, and write the workflow that comments on its pull requests")
     p.add_argument("--verbose", action="store_true", help="show the output of the tests")
     p.add_argument("--version", action="version", version=__version__)
     o = p.parse_args(argv)
@@ -566,7 +682,7 @@ def main(argv=None):
             raise Stop("this folder is not in a git repository. pentimenti compares two versions of a project kept in git: "
                        "run it from inside one")
         rel = lambda f: os.path.relpath(os.path.realpath(f), os.path.realpath(root))
-        folder, conf = (None, {}) if o.no_config else config.find(here, root)
+        folder, conf = (None, {}) if o.no_config else config.find(os.path.join(here, o.cwd or "."), root)
         notes = []
         if conf:
             for k in ("base", "tests", "limit", "timeout"):         # what is typed wins over what the project keeps
@@ -583,10 +699,22 @@ def main(argv=None):
             o.watch += [w for w in conf.get("watch", []) if w not in o.watch]
             o.confirm, o.all_tests = o.confirm or conf.get("confirm", False), o.all_tests or conf.get("all-tests", False)
             o.fail_on_risk, o.fail_on_change = o.fail_on_risk or "risk" in conf["fail-on"], o.fail_on_change or "change" in conf["fail-on"]
+            for k, x in conf.get("env", {}).items():
+                os.environ.setdefault(k, x)
             cmd = cmd or config.command(conf, folder)
         for k, usual in (("base", "HEAD"), ("cwd", "."), ("limit", 12), ("timeout", 1800)):
             if getattr(o, k) is None:
                 setattr(o, k, usual)
+        if o.init:
+            where = rel(os.path.join(here, o.cwd))
+            typed, cmd = bool(cmd), cmd or detect(root, where)
+            if os.sep in cmd[0] and os.path.exists(os.path.join(here, cmd[0])):
+                cmd[0] = os.path.abspath(os.path.join(here, cmd[0]))
+            wrong = init.run(root, where, conf, cmd, typed and not conf.get("command"), lambda: django_settings(root), lambda log: _no_tests_here(root, cmd, log),
+                             set(lines(git("ls-files", "-z", cwd=root))), print)
+            if wrong:
+                raise Stop(wrong)
+            return 0
         for w in o.watch:
             if not re.fullmatch(r"[\w.]+:[\w.]+", w):
                 raise Stop(f"--watch takes module:function or module:Class.method, not {w!r}")
@@ -608,7 +736,11 @@ def main(argv=None):
         rules = _rules(root, base, head, folder, conf, notes)
         scen = [rel(f) for f in o.scenario]
         v = Versions(root, base, head, o.tests or ("head" if scen else "base"), scen, [rel(f) for f in o.copy])
-        cmd = cmd or detect(root, cwd)
+        if not cmd:
+            cmd = detect(root, cwd)
+            if cmd[0] != sys.executable:
+                near = os.path.relpath(cmd[0], os.path.realpath(root))
+                say(f"Running the tests with {cmd[0] if near.startswith('..') else near}, where the project's packages are")
         if os.sep in cmd[0] and os.path.exists(os.path.join(here, cmd[0])):
             cmd[0] = os.path.abspath(os.path.join(here, cmd[0]))
         django = any(c.endswith("manage.py") for c in cmd)
@@ -640,7 +772,7 @@ def main(argv=None):
                            "Add --tests head to run the new tests on both versions.") from e
 
         use_cache, choose = not o.no_cache, not o.all_tests and not scen
-        kmap = cache.key("map", recorder_version(), base, cwd, cmd, v.tests, tests_used(v, head), o.fresh_db, *([o.watch] if o.watch else []))
+        kmap = cache.key("map", recorder_version(), base, cwd, cmd, v.tests, tests_used(v, head), o.fresh_db, cache.env_key(), *([o.watch] if o.watch else []))
         functions, why = functions_changed(v, base, head) if choose else (set(), None)
         kept_map = cache.load(kmap) if use_cache and choose else None
         test_map = kept_map
@@ -673,7 +805,7 @@ def main(argv=None):
             sfile = os.path.join(v.tmp, "skip.txt")
             open(sfile, "w", encoding="utf8").write("\n".join(skip))
             extra["PENTIMENTI_SKIP"] = sfile
-        kbase = cache.key("base", kmap, skip, clock, cache.env_key())
+        kbase = cache.key("base", kmap, skip, clock)
         kept = cache.load(kbase) if use_cache else None
 
         def base_runs():
@@ -704,9 +836,12 @@ def main(argv=None):
         if o.keep_recordings:
             _keep(os.path.join(here, o.keep_recordings), [g[0] for g in got[:3]])
         r = compare(got[0][0], got[1][0], got[2][0], ignore=rules)
-        if o.confirm and r["edits"]:
-            twice = go("[confirm] running head again, to set aside what does not repeat", head, "1", None, extra, n=3)
-            r = compare(got[0][0], got[1][0], got[2][0], twice[0], ignore=rules)
+        doubtful = r.pop("doubtful")
+        if o.confirm and r["edits"] or doubtful:
+            why = "to set aside what does not repeat" if o.confirm else f"since this can vary by itself: {', '.join(doubtful[:3])}{', ...' * (len(doubtful) > 3)}"
+            twice = go(f"[confirm] running head again, {why}", head, "1", None, extra, n=3)
+            r = compare(got[0][0], got[1][0], got[2][0], twice[0], ignore=rules, about=None if o.confirm else doubtful)
+            r.pop("doubtful")
         r["selection"], r["reused"] = selection, reused
         r["autovacuum"] = got[2][3].get("autovacuum", False)
         r["base"] = base[:9]
@@ -724,11 +859,8 @@ def main(argv=None):
             r["unseen"]["unread"] = unread
             r["unseen"]["python"] = "%d.%d" % sys.version_info[:2]
         r["warnings"] = notes + _unwatched(o.watch, got[0][3]["calls"], got[2][3]["calls"])
-        if not any("time_machine" in g for g in [subprocess.run(
-                [cmd[0] if "python" in os.path.basename(cmd[0]) else sys.executable, "-c", "import time_machine; print('time_machine')"],
-                capture_output=True, text=True).stdout]):
-            r["warnings"].append("time-machine is not installed in the project's environment, so the clock is not pinned "
-                                 "and times may show up as changes.")
+        if got[2][3].get("noclock"):
+            r["warnings"].append(f"The clock is not pinned, so times may show up as changes: {got[2][3]['noclock']}")
         deps = changed_deps(v, base, head)
         if deps:
             r["warnings"].append(f"{', '.join(deps[:3])}{' and others' if len(deps) > 3 else ''} changed, but both versions "
@@ -753,7 +885,15 @@ def main(argv=None):
         head_runs = got[-1][0]
         both = r["failing_both"] = [k for k, d in got[0][0].items() if not d["ok"] and not head_runs.get(k, {}).get("ok", True)]
         if both:
-            r["failing_why"] = _reason(got[0][0][both[0]].get("error") or "")
+            first_error = got[0][0][both[0]].get("error") or ""
+            r["failing_why"] = _reason(first_error)
+            if len(both) == len(got[0][0]) and "DJANGO_SETTINGS_MODULE" in first_error:
+                r["warnings"].append(_which_settings(v).strip())
+            timed = [k for k in both if _asks_the_time(got[0][0][k])]
+            if timed:
+                r["warnings"].append(f"{len(timed)} of the scenarios that fail on both versions ask{'s' * (len(timed) == 1)} the database for the time "
+                                     f"({timed[0]}{' and others' * (len(timed) > 1)}). Its clock is the real one, while that of the program "
+                                     "is pinned: a test that compares the two can fail for this alone.")
             r["warnings"].append(f"{len(both)} scenario(s) fail on both versions: they are compared only up to where they fail. "
                                  f"{', '.join(both[:3])}{f' and {len(both) - 3} more (--json names them all)' if len(both) > 3 else ''}. "
                                  "If they pass without pentimenti, it is pentimenti that breaks them: please report it.")

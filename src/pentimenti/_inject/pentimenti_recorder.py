@@ -172,9 +172,19 @@ def start_clock():
     if CLOCK:
         try:
             import time_machine
-        except Exception:
+        except Exception as e:
+            _no_clock(e)
             return
         _set_clock(0)
+
+
+def _no_clock(e):
+    v = "%d.%d" % sys.version_info[:2]
+    why = (f"the project's environment has no time-machine, and the one that came with pentimenti is not made for its Python {v}. "
+           f"Install it there, or run pentimenti with that Python: uvx --python {v} pentimenti" if isinstance(e, ImportError)
+           else f"time-machine does not load ({e!r})")
+    with open(os.path.join(OUT, f"{os.getpid()}.noclock"), "w", encoding="utf8") as f:
+        f.write(why)
 
 
 def _set_clock(n):
@@ -1763,6 +1773,73 @@ def p_logging(m):
     m.Logger._log = _log
 
 
+def _logger_caller(*own):
+    """The code that logs, past the frames of the logging library itself, and whether the standard library's logging hands
+    the message over: it was recorded there."""
+    f = sys._getframe(2)
+    while f is not None and any(p in f.f_code.co_filename.replace(os.sep, "/") for p in (*own, _INJECTED, "<string>")):
+        f = f.f_back
+    caller, handed = f, False
+    for _ in range(12):
+        if f is None:
+            break
+        handed = handed or f.f_code.co_filename.replace(os.sep, "/").endswith("/logging/__init__.py")
+        f = f.f_back
+    return caller, handed
+
+
+_INJECTED = "/_inject/pentimenti_"
+
+
+def p_loguru(m):
+    """The same for loguru. Its own hook for changing a record sees the finished message, and only at the levels that are on."""
+    orig = m.Logger._log
+
+    def note(record):
+        exc = record["exception"]
+        emit("log", f"{record['level'].name.lower()} {record['name']}", message=_untimed(record["message"]),
+             **({"exception": exc.type.__name__} if exc and exc.type else {}))
+
+    def _log(self, level, from_decorator, options, message, args, kwargs):
+        try:
+            # one frame deeper than loguru expects to be
+            exception, depth, record, lazy, colors, raw, capture, patchers, extra = options
+            if _current is not None and not getattr(_busy, "on", False):
+                caller, handed = _logger_caller("/loguru/")
+                if caller is not None and _ours(caller) and not handed:
+                    patchers = [*patchers, note]
+            options = (exception, depth + 1, record, lazy, colors, raw, capture, patchers, extra)
+        except Exception:
+            return orig(self, level, from_decorator, options, message, args, kwargs)
+        return orig(self, level, from_decorator, options, message, args, kwargs)
+
+    _log.__wrapped__ = orig
+    m.Logger._log = _log
+
+
+def p_structlog(m):
+    """And for structlog: the event with its fields, unless a processor drops it."""
+    orig = m.BoundLoggerBase._process_event
+
+    def note(self, method_name, event, event_kw):
+        try:
+            if _current is not None and not getattr(_busy, "on", False):
+                caller, handed = _logger_caller("/structlog/")
+                if caller is not None and (_ours(caller) or "/concurrent/futures/" in caller.f_code.co_filename) and not handed:
+                    fields = {k: _untimed(v) if isinstance(v, str) else v for k, v in {**self._context, **event_kw}.items() if k != "exc_info"}
+                    emit("log", " ".join([method_name, *([self._logger.name] if isinstance(getattr(self._logger, "name", None), str) else [])]),
+                         message=_untimed(str(event)), **({"fields": fields} if fields else {}))
+        except Exception:
+            pass
+
+    # structlog finds who logs by skipping the frames of modules with its own name: this one must have it too
+    own = {"__name__": m.__name__, "orig": orig, "note": note}
+    exec("def _process_event(self, method_name, event, event_kw):\n    got = orig(self, method_name, event, event_kw)\n"
+         "    note(self, method_name, event, event_kw)\n    return got\n", own)
+    own["_process_event"].__wrapped__ = orig
+    m.BoundLoggerBase._process_event = own["_process_event"]
+
+
 class _Tee:
     """The body of a streamed response, noted in its effect as the test reads it. Nothing is read ahead: a stream
     of events never ends, and what the app does while it streams must happen when the test asks for it."""
@@ -1843,6 +1920,9 @@ def p_starlette_ws(m):
     _wrap(m.WebSocketTestSession, "receive", after=after)
 
 
+_CLOCKS = {n + end for n in ("time", "monotonic", "perf_counter", "process_time", "thread_time") for end in ("", "_ns")}
+
+
 def p_mock(m):
     # A mock given to patch() unnamed is named by what it stands in for, as one patch() makes itself is
     patched = {}
@@ -1857,11 +1937,19 @@ def p_mock(m):
         return own
 
     def before(self, /, *a, **k):
+        if "_pentimenti_clock" in self.__dict__:
+            return
         named = {(n + "=" if n in ("args", "kind", "ident") else n): repr(v) for n, v in sorted(k.items())}
         emit("mock", name(self), args=[repr(x) for x in a], **named)
 
     def entered(r, self, *a, **k):
         new = self.new
+        try:
+            # In place of time.monotonic for the whole program, it is read by every thread and library, as many times as it happens
+            if self.attribute in _CLOCKS and isinstance(r, m.NonCallableMock) and self.getter() is time:
+                r.__dict__["_pentimenti_clock"] = True
+        except Exception:
+            pass
         if isinstance(new, m.NonCallableMock) and new._mock_name is None and new._mock_new_parent is None:
             try:
                 target = self.getter()
@@ -1963,6 +2051,8 @@ PROBES = {
     "http.client": p_http_client,
     "socket": p_socket,
     "logging": p_logging,
+    "loguru._logger": p_loguru,
+    "structlog._base": p_structlog,
     "django.contrib.sessions.middleware": p_django_sessions,
     "flask.sessions": p_flask_sessions,
     "starlette.middleware.sessions": p_starlette_sessions,
@@ -2142,13 +2232,21 @@ class _Hook:
 
 
 class _Ourselves:
-    """Finds `import pentimenti` where the project's environment lacks it, as when the command runs through uvx.
-    Last in line: what the environment has comes first."""
+    """Finds `import pentimenti`, and time-machine, where the project's environment lacks them, as when the command runs
+    through uvx. Last in line: what the environment has comes first."""
 
     def find_spec(self, name, path=None, target=None):
         if name == "pentimenti":
             home = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             return importlib.util.spec_from_file_location(name, os.path.join(home, "__init__.py"), submodule_search_locations=[home])
+        lib = os.environ.get("PENTIMENTI_CLOCK_LIB")
+        if lib and name in ("time_machine", "_time_machine"):
+            from importlib.machinery import EXTENSION_SUFFIXES
+            built = next((p for p in (os.path.join(lib, "_time_machine" + s) for s in EXTENSION_SUFFIXES) if os.path.isfile(p)), None)
+            if built:           # it is compiled, and only for the Python version that runs pentimenti
+                home = os.path.join(lib, name)
+                return (importlib.util.spec_from_file_location(name, built) if name[0] == "_" else
+                        importlib.util.spec_from_file_location(name, os.path.join(home, "__init__.py"), submodule_search_locations=[home]))
 
 
 _done = set()
@@ -2235,13 +2333,48 @@ class _Written:
             pass
 
 
+def _a_logger_opens():
+    """Whether it is logging, or loguru, that opens the file: it holds the lines of a log. Not a handler of the app's own."""
+    return sys._getframe(2).f_code.co_filename.replace(os.sep, "/").endswith(("/logging/__init__.py", "/loguru/_file_sink.py"))
+
+
+# The machine's folders for temporary files. Tests have one of their own for each run, but some write here by name, and with
+# the names that random gives: the same in the first run and in the one of head, which would find what the first left.
+_SHARED = {os.path.realpath("/tmp"), *([os.path.dirname(os.path.realpath(os.environ["TMPDIR"]))] if os.environ.get("TMPDIR") else [])}
+_made = set()
+
+
+def _makes(path):
+    """Notes a file or folder that the program is about to make there, for the command to take it away after the run."""
+    full = os.path.abspath(os.fsdecode(path))
+    folder = os.path.dirname(full)
+    if folder != "/" and full not in _made and (folder in _SHARED or os.path.realpath(folder) in _SHARED) and not os.path.lexists(full):
+        _made.add(full)
+        with _read(os.path.join(OUT, f"{os.getpid()}.made"), "a", encoding="utf8", errors="surrogateescape") as f:
+            f.write(json.dumps(full) + "\n")
+
+
 def _audit(event, args):
+    try:
+        if event == "os.mkdir" and isinstance(args[0], (str, bytes)) and args[2] in (None, -1):
+            _makes(args[0])
+        elif event == "os.rename" and isinstance(args[1], (str, bytes)) and args[3] in (None, -1):
+            _makes(args[1])
+        elif event == "open" and isinstance(args[0], (str, bytes)) and (
+                set(args[1]) & set("wax") if isinstance(args[1], str) else isinstance(args[2], int) and args[2] & os.O_CREAT):
+            _makes(args[0])
+    except Exception:
+        pass
     if event == "sqlite3.connect" and args and isinstance(args[0], (str, bytes)):
         path = os.fsdecode(args[0])
         if path.startswith("file:"):
             path = path[5:].partition("?")[0]
         if path and path != ":memory:":
             _databases.add(os.path.abspath(path))
+            try:
+                _makes(path)
+            except Exception:
+                pass
     if _current is None:
         return
     if event == "open":
@@ -2259,6 +2392,9 @@ def _audit(event, args):
             return      # refused: the file is there already
         appends = "a" in mode if isinstance(mode, str) else bool(flags & os.O_APPEND)
         effect = emit("file", "write " + path.replace(CWD, "."))
+        if effect is not None and _a_logger_opens():
+            effect["content"] = "<log, see its lines>"      # with the time of each, and those of the libraries
+            return
         notes = _current.setdefault("files", {})
         if effect is not None and full not in notes:
             notes[full] = _Written(full, effect, appends)
@@ -2300,6 +2436,7 @@ def install():
     # ORMs reload objects once they are collected, so a collection at a random moment
     # changes which queries run. Collect between scenarios instead.
     gc.disable()
+    sys.meta_path.append(_Ourselves())
     _pin_randomness()
     _seed("startup")
     # time_machine is also a pytest plugin, and pytest wants to import it first.
@@ -2313,7 +2450,6 @@ def install():
     _env_print()
     _add_calls()
     sys.meta_path.insert(0, _Hook())
-    sys.meta_path.append(_Ourselves())
     for name in list(PROBES):
         if name in sys.modules:
             probe(name, sys.modules[name])

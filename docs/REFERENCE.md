@@ -8,14 +8,14 @@
 pentimenti [BASE] [HEAD] [options] [-- COMMAND]
 ```
 
-BASE is the old version (default: the last commit), HEAD the new one (default: your working files, uncommitted changes included). COMMAND runs your tests (default: `python manage.py test` for a Django project without pytest, otherwise `python -m pytest`).
+BASE is the old version (default: the last commit), HEAD the new one (default: your working files, uncommitted changes included). COMMAND runs your tests (default: `python manage.py test` for a Django project without pytest, otherwise `python -m pytest`), with the Python of the project's environment: the one pentimenti is installed in when it is active, otherwise `.venv`, `venv` or `env` from the app's folder up to the top of the repository, the one of Poetry or Pipenv, or the active one.
 
 | Option | |
 |---|---|
 | `-s FILE` | Run this test file on both versions, even if it is new |
 | `--tests base\|head` | Whose tests to run. Default: the old ones, so that the new code meets the old expectations and an edited test cannot hide a change. The report names the test files the change edits, which therefore did not run. With `head`, new test functions that pass on the old version too are listed: they do not test the change. Under pytest, a new test file that does not import on the old version is listed with the reason, and the other tests are still compared |
 | `--all-tests` | Run every test. By default only the tests that reach the functions the change edits run (see [below](#faster-on-the-second-run)) |
-| `--confirm` | When something changed, run the new version once more and count only the changes that show again; a note names the others. For apps where threads or concurrent tasks finish in an order of their own. The extra run happens only when there is a change |
+| `--confirm` | When something changed, run the new version once more and count only the changes that show again; a note names the others. For apps where threads or concurrent tasks finish in an order of their own. The extra run happens only when there is a change. Without this option it happens for what can vary by itself, and then only that has to show again: something, other than a read, that the old version already does more or fewer times by chance, and a size (`199 bytes`) that moves by 3 bytes or less, as when a time inside it has a digit less |
 | `--no-cache` | Run the old version again even if its results were kept from an earlier run |
 | `--keep-recordings FOLDER` | Save what the runs recorded in a new folder, which only you can read: it holds what your tests send and receive |
 | `--copy .env` | Copy a file or folder that git ignores and the app needs. When no test can start, the message names the ones left out |
@@ -27,6 +27,7 @@ BASE is the old version (default: the last commit), HEAD the new one (default: y
 | `--watch MODULE:FUNCTION` | Also record the calls to this function (see [below](#watch-your-own-functions)); repeatable |
 | `--fresh-db URL` | A PostgreSQL database to empty before each run (see [below](#postgresql-and-parallel-tests)); repeatable |
 | `--no-config` | Leave out the options in `pyproject.toml` |
+| `--init` | Set the project up: list its tests to see that they can run, write the workflow that comments on pull requests and, for a Django project that needs it, `DJANGO_SETTINGS_MODULE` in `pyproject.toml`. It writes nothing when the tests cannot be listed, and replaces no file |
 | `--demo` | Show what pentimenti does, on a small app made for it |
 | `--verbose` | Show the output of the tests |
 | `--fail-on-risk` | Exit with 1 when the report lists a [risk](../README.md#risks) |
@@ -41,6 +42,7 @@ What a project always needs can stay in its `pyproject.toml`, so that everyone, 
 command = ".venv/bin/python -m pytest -q tests/api"
 base = "main"
 copy = [".env"]
+env = { DJANGO_SETTINGS_MODULE = "tests.settings" }
 fail-on = "risk"
 watch = ["billing.gateway:Gateway.charge"]
 ignore = [{ where = "GET /health: uptime", why = "counts seconds since the start" }]
@@ -51,11 +53,12 @@ ignore = [{ where = "GET /health: uptime", why = "counts seconds since the start
 | `command` | The test command, as a text or a list |
 | `base`, `tests`, `cwd`, `limit`, `timeout` | As the options of the same name |
 | `copy`, `fresh-db`, `watch` | Lists, added to what the command line gives |
+| `env` | Environment variables the tests need, as texts. One that is set already wins. Not a place for secrets: the file is in the repository |
 | `confirm`, `all-tests` | `true` to turn them on |
 | `fail-on` | `"risk"`, `"change"`, or a list of both |
 | `ignore` | Changes not to count (see [below](#changes-not-to-count)) |
 
-Paths start from the folder of the file, and so does the app when there is no `cwd`. pentimenti takes the nearest `pyproject.toml` that has the table, from the current folder up to the top of the repository. What you type wins over what the file says. A key it does not know stops it, with the list of those it does. When the change under review edits the table, a note says which keys.
+Paths start from the folder of the file, and so does the app when there is no `cwd`. pentimenti takes the nearest `pyproject.toml` that has the table, from the current folder (or that of `--cwd`) up to the top of the repository. What you type wins over what the file says. A key it does not know stops it, with the list of those it does. When the change under review edits the table, a note says which keys.
 
 ## Watch your own functions
 

@@ -745,3 +745,29 @@ def test_a_base_where_everything_failed_is_not_kept(repo, tmp_path_factory, choo
     assert "reusing" not in err and "now pass" not in out and "1 change in behaviour" in out, out
     code, out, err = pentimenti(*args)
     assert "reusing" in err and "1 change in behaviour" in out, out
+
+
+def test_a_test_that_compares_the_clock_of_the_database_is_explained(repo):
+    """Redash keeps a query's result for a minute, and asks PostgreSQL whether it has passed."""
+    (repo / "test_time.py").write_text(
+        "import app, time\nfrom sqlalchemy import text\ndef test_it():\n    with app.engine.begin() as c:\n"
+        "        got = c.execute(text(\"SELECT strftime('%s', 'now') - :t\"), dict(t=int(time.time()))).scalar()\n"
+        "    assert got == 1234\ndef test_other():\n    with app.engine.begin() as c:\n        c.execute(text('SELECT 1'))\n    assert 0\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "two"], cwd=repo, check=True)
+    code, out, err = pentimenti("HEAD", "HEAD")
+    assert "1 of the scenarios that fail on both versions asks the database for the time (test_time.py::test_it)" in out, out + err
+    assert "2 scenario(s) fail on both versions" in out
+
+
+def test_what_happens_by_itself_makes_head_run_again(repo, tmp_path_factory):
+    """Without `--confirm` too: a write that the old version already makes more or fewer times by chance."""
+    runs = tmp_path_factory.mktemp("runs") / "n"
+    (repo / "test_app.py").write_text(
+        f"import os, app, pytest\nRUNS = {str(runs)!r}\nN = os.path.getsize(RUNS) if os.path.exists(RUNS) else 0\nopen(RUNS, 'a').write('x')\n"
+        "@pytest.mark.parametrize('i', range(40))\ndef test_order(i):\n    if i == 10 * N:\n        app.order(100)\n    assert app.unused()\n")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "two"], cwd=repo, check=True)
+    code, out, err = pentimenti("HEAD", "HEAD", "--fail-on-change", "--json", str(runs.parent / "r.json"))
+    assert "[confirm] running head again, since this can vary by itself: INSERT orders" in err, err
+    assert code == 0 and "No change observed" in out and "not counted, because a second run of the new version did not show" in out, out
+    assert "doubtful" not in json.loads((runs.parent / "r.json").read_text())
