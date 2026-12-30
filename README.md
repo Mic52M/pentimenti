@@ -237,14 +237,15 @@ The same method, tried on five commits of a real project, is in [`examples/meali
 
 ### Risks
 
-The report opens with a verdict line, then lists under "Risks" what changes the security surface or reaches the outside world in a new way:
+The report opens with a verdict line, then lists under "Risks" what changes the security surface, reaches the outside world in a new way, or fails without a test going red:
 
 - a route that answered with an error before and with success now, to a request with no `Authorization` header and no cookie: a new public endpoint, or one whose check was dropped;
 - a cookie that loses `HttpOnly` or `Secure`;
 - a security header (CORS, CSP, HSTS, `X-Frame-Options`, ...) changed or no longer sent;
 - a redirect to another host;
 - a call to a host the old version never called, an email to a recipient it never wrote to, a program it never ran;
-- a table the old version never deleted from.
+- a table the old version never deleted from;
+- an error in the app's log that the old version did not write there: often one that the app catches, so no test fails.
 
 Hosts, recipients and programs that already differ between two runs of the old version are not counted, nor those of a scenario whose old version failed before reaching them. `--fail-on-risk` turns any of them into a failed job.
 

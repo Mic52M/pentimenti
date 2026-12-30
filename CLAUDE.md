@@ -10,7 +10,7 @@ Read `docs/CONTEXT.md` before proposing new directions or features: it says what
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # on macOS inside iCloud: venv in ~/.venvs/pentimenti, .venv is a link
-.venv/bin/python -m pytest -q          # 522 tests; add -n 4 to run them in parallel (PostgreSQL and MySQL tests run with PENTIMENTI_TEST_PG and PENTIMENTI_TEST_MYSQL)
+.venv/bin/python -m pytest -q          # 530 tests; add -n 4 to run them in parallel (PostgreSQL and MySQL tests run with PENTIMENTI_TEST_PG and PENTIMENTI_TEST_MYSQL)
 .venv/bin/pentimenti HEAD HEAD            # noise check: must say "No change observed"
 .venv/bin/python tools/small_changes.py   # 43 small changes, one app each: exits with 1 if one outside the known limits goes unreported
 .venv/bin/python tools/missed_changes.py CLONE OUT.jsonl --path PACKAGE -- TEST COMMAND   # random edits in a real app, in a clone made for it
@@ -24,7 +24,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # on macOS inside i
 3. `normalize.py` masks values that are random by construction (uuids, tokens, dates).
 4. `compare.py` learns what varies by itself by comparing the two base runs, then compares the first with head and groups equal changes.
 5. `report.py` prints text or Markdown. Database reads always go last.
-6. `select.py` finds the functions whose body changes and, from the test → function map recorded on base, the tests to run; it gives up (all tests) for anything that runs at import or outside a single test. `cache.py` keeps the map and the base runs in `~/.cache/pentimenti`: the worktree has a fixed path per repository, with a lock, because paths end up in the data.
+6. `select.py` finds the functions whose body changes and, from the test → function map recorded on base, the tests to run; it gives up (all tests) for anything that runs at import or outside a single test. `cache.py` keeps the map and the base runs in `~/.cache/pentimenti`: the worktree has a fixed path per repository, with a lock, because paths end up in the data. `gaps.py` says how a scenario reaches changed lines that never ran.
 7. `freshdb.py` empties a PostgreSQL database that pentimenti created, before each run (`--fresh-db`).
 8. `config.py` reads `[tool.pentimenti]`. The `ignore` rules used are those of the old version, so that a change cannot hide itself. `demo.py` holds the app of `--demo`.
 

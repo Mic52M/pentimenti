@@ -123,7 +123,7 @@ On Mealie, `pentimenti HEAD HEAD` on PostgreSQL went from 22,597 changes with au
 | `risks` | Each with `what` and the number of `scenarios` |
 | `expectations` | Each with `scenario`, `what`, `where`, `ok` and `detail` |
 | `broken`, `fixed`, `missing` | Scenarios that now fail, each with the reason; that now pass; that did not run on the new version |
-| `unseen` | Changed lines: `total`, and `files` with those that never ran. `unavailable` says why it is not known |
+| `unseen` | Changed lines: `total`, and `files` with those that never ran. `where` says for each group of them what a scenario must do to get there: `file`, `lines`, `function`, `when` (the conditions on the way, outermost first) and `tests` (those that start the function already; `null` when not known). `unavailable` says why it is not known |
 | `ignored` | What each `ignore` rule set aside: `where`, `why`, `titles`, `scenarios` |
 | `warnings` | The notes at the end of the report |
 

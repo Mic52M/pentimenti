@@ -1,5 +1,16 @@
 # Changelog
 
+## Not released
+
+### Added
+
+- "Not observed" says what a scenario must do to reach the changed lines that no test ran: the function, the conditions on the way there, and a test that starts that function already. The same is in the JSON, under `unseen.where`.
+
+### Changed
+
+- An error that the app writes in its log, and did not write before, is a risk: it is in the verdict line, and `--fail-on-risk` counts it. Before, a report could say "no risk found" above an error that the app had caught.
+- The skill for coding agents starts from the project's tests, then writes scenarios for the lines they do not reach, and goes on until the lines that matter ran.
+
 ## 0.4.0 (December 30, 2026)
 
 ### Added

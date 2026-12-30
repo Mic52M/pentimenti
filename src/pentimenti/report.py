@@ -376,8 +376,14 @@ def render(r, markdown=False, limit=12):
                 missed = total - seen
                 out.append(f"{missed} of {_plural(total, 'changed line')} {'was' if missed == 1 else 'were'} never executed, "
                            "so nothing above covers them:")
-                for f, lines in list(u["files"].items())[:limit]:
-                    out.append(f"{'-' if markdown else ' *'} {f}: {_ranges(lines)}")
+                places = u.get("where") or [dict(file=f, lines=lines) for f, lines in u["files"].items()]
+                for g in places[:limit]:
+                    out.append(f"{'-' if markdown else ' *'} {g['file']}: {_ranges(g['lines'])}")
+                    out += ["     " + l for l in _way_there(g, nm)]
+                if len(places) > limit:
+                    out.append(f"   … and {_plural(len(places) - limit, 'more place')}")
+                if u.get("where"):
+                    out.append("To see what they do, write a scenario that gets there, and run it with: pentimenti … -s FILE")
         if untracked:
             names = ", ".join(untracked[:8]) + (f" and {len(untracked) - 8} more" if len(untracked) > 8 else "")
             out.append(f"No line of {'this changed file' if len(untracked) == 1 else 'these changed files'} sits inside a "
@@ -436,6 +442,19 @@ def _spaces_visible(a, b):
     lo = max(0, i - 40)
     esc = lambda s: ("…" if lo else "") + json.dumps(s[lo:], ensure_ascii=False)[1:-1]
     return esc(a), esc(b)
+
+
+def _way_there(g, nm):
+    """How a scenario reaches lines that never ran: their function, the conditions, a test to start from."""
+    if not g.get("function"):
+        return []
+    when, tests = g["when"], g.get("tests")
+    out = [f"in {g['function']}" + (f", when {' and '.join(when[-3:])}" if when else "")]
+    if tests:
+        out.append(f"{_plural(len(tests), 'test')} {'starts' if len(tests) == 1 else 'start'} that function, e.g. {_short(nm(tests[0]), 160)}")
+    elif tests is not None:
+        out.append("no test starts that function")
+    return out
 
 
 def _ranges(lines):

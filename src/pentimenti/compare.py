@@ -1507,8 +1507,14 @@ def _abs_host(url):
     return m[1].lower() if m else None
 
 
+def _message(gist):
+    """The text of a log line, as the report writes it."""
+    m = re.search(r'"(?:message|event)": "((?:[^"\\]|\\.)*)', gist or "")
+    return m[1].replace('\\"', '"')[:160] if m else ""
+
+
 def find_risks(A, B, N, edits, opened):
-    """What changes the app's security surface or reaches the outside world in a new way."""
+    """What changes the app's security surface, reaches the outside world in a new way, or fails where the app hides it."""
     out = []
 
     def add(what, scenarios):
@@ -1546,6 +1552,11 @@ def find_risks(A, B, N, edits, opened):
         m = re.match(r"^DELETE (\S+) now also runs$", e.title)
         if m:
             later.append((6, f"now deletes from {m[1]}", e.scenarios - late))
+            continue
+        m = re.match(r"^(?:error|critical|exception|fatal) ?(.*) now also happens$", e.title) if e.kind == "log" else None
+        if m:
+            said = _message(e.after)
+            later.append((7, f"logs an error it did not log before{': ' + m[1] if m[1] else ''}{': ' + said if said else ''}", e.scenarios - late))
     def hosts(s):
         return {_host(o) for o in s.other if o.kind == "http"} | {
             o.loose.split(" ", 1)[-1] for o in s.other if o.kind == "socket"}

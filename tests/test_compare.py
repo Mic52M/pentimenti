@@ -494,6 +494,24 @@ def test_risk_new_deletes():
     assert _risks(rec(), rec(d)) == ["now deletes from invoices"]
 
 
+def test_risk_an_error_that_only_the_log_tells():
+    """The import of changedetection.io: the row fails, the app catches it, and no test goes red."""
+    log = lambda level, text: ("log", f"{level} imports.importer", {"message": text})
+    said = "'NoneType' object has no attribute 'strip'"
+    assert _risks(rec(), rec(log("error", said))) == [f"logs an error it did not log before: imports.importer: {said}"]
+    assert _risks(rec(), rec(log("critical", said))) == [f"logs an error it did not log before: imports.importer: {said}"]
+    assert _risks(rec(), rec(log("error", 'no "id" in row'))) == ['logs an error it did not log before: imports.importer: no "id" in row']
+    assert _risks(rec(), rec(log("warning", said))) == []
+    assert _risks(rec(log("error", said)), rec(log("error", said))) == []
+
+
+def test_no_risk_from_an_error_logged_after_the_point_where_the_old_version_stopped():
+    a, n = rec(), rec(("log", "error app", {"message": "no such row"}))
+    for s in a.values():
+        s["ok"], s["error"] = False, "KeyError: 'x'"
+    assert _risks(a, n) == []
+
+
 def test_no_risk_for_plain_changes():
     assert _risks(rec(resp("/x", {"a": 1})), rec(resp("/x", {"a": 2}))) == []
 

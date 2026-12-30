@@ -151,6 +151,8 @@ def test_not_observed_with_app_in_a_subfolder(tmp_path, monkeypatch):
         return
     assert "1 of 2 changed lines was never executed" in out
     assert "backend/app.py: 15" in out
+    # What a scenario must do to get there: the function, and a test that starts it (none does)
+    assert "in unused\n     no test starts that function\nTo see what they do, write a scenario" in out, out
 
 
 EXPECT_TEST = '''import pentimenti, pytest, app

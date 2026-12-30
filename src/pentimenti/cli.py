@@ -16,6 +16,7 @@ from collections import Counter
 
 from . import __version__, cache, config, demo, freshdb, init
 from .compare import _reason, compare
+from .gaps import places, starters
 from .select import changed_functions, hunks, pick
 from .report import render
 
@@ -855,6 +856,9 @@ def main(argv=None):
             seen = set(hits or ())
             missed = {f: [n for n in ns if (f, n) not in seen] for f, ns in watch.items()}
             r["unseen"] = dict(total=total, files={f: n for f, n in missed.items() if n}, untracked=untracked)
+            r["unseen"]["where"] = [
+                dict(file=f, **g, tests=starters(test_map, f, g["function"]))
+                for f, ns in r["unseen"]["files"].items() for g in places(_text_in(v, f, head), ns)]
         if unread:
             r["unseen"]["unread"] = unread
             r["unseen"]["python"] = "%d.%d" % sys.version_info[:2]

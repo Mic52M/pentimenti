@@ -92,4 +92,28 @@ A variable got a new name, and one check kept the old one: `import --from-logfil
 | Datasette 35b528d | Four files, 732 tests | The new pages, but no test has a private table there |
 | beets 4260162d | `test_ui.py`, `test_importer.py` and two plugins, 315 tests | No outside effect changed. The lines at fault are under "Not observed": `beets/ui/commands.py: 1358, 1362, 1383, 1390` |
 
-So when a report says nothing changed, "Not observed" is the part to read: it says where a scenario is missing.
+So when a report says nothing changed, "Not observed" is the part to read: it says where a scenario is missing, and since the version after 0.4.0 also the function, the conditions on the way there and a test to start from.
+
+## With a coding agent that does not know
+
+The four commits above, plus the most recent one of each of four other projects whose repair names the commit that caused it: [llm 6ee57e6](https://github.com/simonw/llm/commit/6ee57e6), [changedetection.io 629e67b0](https://github.com/dgtlmoon/changedetection.io/commit/629e67b0), [Bugsink 4522ca2](https://github.com/bugsink/bugsink/commit/4522ca2) and [Kinto ab03760](https://github.com/Kinto/kinto/commit/ab03760). The eight were chosen before any run. An agent got each repository with two commits only, before and after, and was asked what the change does and whether to merge it, not that something was wrong. One agent followed [the skill](../../plugin/skills/pentimenti/SKILL.md), another worked as it liked, without pentimenti.
+
+| | Named the problem that was repaired later | Median time |
+|---|---|---|
+| pentimenti alone, with the tests of the project near the change | 1 of 8 | |
+| Strong agent with pentimenti | 8 of 8 | 8 minutes |
+| The same agent without pentimenti | 8 of 8 | 3 and a half minutes |
+| Small, cheap agent with pentimenti | 5 of 8 | 3 and a half minutes |
+| The same small agent without pentimenti | 3 of 8 | 2 minutes |
+
+So on these commits a strong agent, asked for a careful review, does not need pentimenti to find the problem, and is faster without it. Each also found a defect that the other did not. The agent without it found that a row page of Datasette answers 500 when a table that points there has another foreign key declared without naming the column. On the beets commit, the agent with pentimenti found that `beet import -L` always crashes: the report names the condition `not opts.library` above lines that no test ran, and it tried the opposite. The project [repaired that too](https://github.com/beetbox/beets/commit/5677f9be), eight days later, and the page above had missed it.
+
+With the small agent the order is the other way round. The two problems it named only with pentimenti are the import of changedetection.io, where the agent without it answered to merge, and the labels of a private table in Datasette. In both, pentimenti's report shows the problem, once the agent had written a scenario for it. Three things to know about these results:
+
+- On the beets commit the agent did not run pentimenti, and found the problem by reading. So the report shows the problem in four of the five.
+- On the Kinto commit it named the old rows, but wrote no scenario for them and set them aside as out of reach. That counts as missed.
+- On the RomM commit about downloads it missed the downloads, but found that nine feeds which answered before now fail with a server error. The project has tests for them, in a file whose name pytest does not collect. The agent without pentimenti found neither.
+
+The number of tokens was about the same with and without pentimenti.
+
+What this does not say: there was one run for each case and each agent, and with eight cases a difference of two can be chance. The instructions of the skill were written after reading these cases. Nothing was tried with an agent that reviews its own work, or with larger changes.
